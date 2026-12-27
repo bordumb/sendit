@@ -8,6 +8,7 @@ import sys
 import time
 
 import pytest
+from fakes.aws import stop_agent
 from fakes.runpod import FakeRunpod
 
 from sendit.adapters.api.client import CoordinatorError
@@ -38,6 +39,9 @@ def here(project, monkeypatch):
         deadline = time.monotonic() + 10
         while Home(project.root / ".sendit").busy() and time.monotonic() < deadline:
             time.sleep(0.05)
+    # Agents outlive their coordinator on purpose, so the ones left mid-run are stopped here.
+    for folder in project.root.glob(".sendit/nodes/*"):
+        stop_agent(folder)
 
 
 def ask(capsys, *words):

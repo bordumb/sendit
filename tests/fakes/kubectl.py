@@ -5,8 +5,10 @@ import sys
 
 from fakes.aws import stop_agent
 
+from sendit.adapters.agent.binary import agent_binary
+
 TOOL = """#!{python}
-import json, os, pathlib, sys
+import json, os, pathlib, signal, subprocess, sys
 root = pathlib.Path({root!r})
 words = sys.argv[1:]
 with (root / "calls").open("a") as out:
@@ -44,6 +46,11 @@ elif words[0] == "get":
 elif words[0] == "delete":
     for name in words[2:]:
         if name in jobs:
+            for folder in (root / name).glob(".sendit/nodes/*"):
+                stop = [{agent!r}, "status", "--dir", str(folder)]
+                found = subprocess.run(stop, capture_output=True, text=True)
+                if found.returncode == 0:
+                    os.kill(json.loads(found.stdout)["pid"], signal.SIGKILL)
             (root / name).rename(root / f"deleted-{{name}}")
 elif words[0] == "exec":
     assert words[1] == "-i" and words[3:6] == ["-c", "main", "--"]
@@ -58,7 +65,9 @@ class FakeCluster:
         self.root = root / "cluster"
         self.root.mkdir(parents=True)
         self.kubectl = root / "kubectl"
-        self.kubectl.write_text(TOOL.format(python=sys.executable, root=str(self.root)))
+        self.kubectl.write_text(
+            TOOL.format(python=sys.executable, root=str(self.root), agent=str(agent_binary()))
+        )
         self.kubectl.chmod(0o755)
 
     def jobs(self):

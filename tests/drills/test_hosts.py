@@ -8,6 +8,7 @@ import signal
 import time
 
 import pytest
+from fakes.aws import stop_agent
 from fakes.s3 import KEYS, FakeS3
 from fakes.shell import make_ssh
 
@@ -58,8 +59,8 @@ class Lab:
     def close(self):
         for path in self.root.glob("*/.sendit/coordinators/*/keeper/pid"):
             stop(int(path.read_text()), signal.SIGTERM)
-        for path in self.root.glob("gpu*/.sendit/nodes/*/agent.pid"):
-            stop(int(path.read_text()), signal.SIGTERM)
+        for folder in self.root.glob("gpu*/.sendit/nodes/*"):
+            stop_agent(folder)
 
 
 def stop(pid, number=signal.SIGKILL):
