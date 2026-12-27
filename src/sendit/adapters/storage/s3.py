@@ -167,7 +167,7 @@ class S3BlobStore:
         # Uploads are checked and all-or-nothing, so a file that is there is whole.
         if self.has(sha256):
             return
-        headers = {"x-amz-checksum-sha256": _checksum(sha256)}
+        headers = checksum_header(sha256)
         with self._call(
             "PUT", self._blob(sha256), "save a file", body=body, sha256=sha256, headers=headers
         ):
@@ -223,7 +223,7 @@ class S3BlobStore:
     def upload_link(self, sha256: str, size: int) -> str | None:
         """Return a link that accepts only these bytes."""
         del size
-        return self._link("PUT", sha256, {"x-amz-checksum-sha256": _checksum(sha256)})
+        return self._link("PUT", sha256, checksum_header(sha256))
 
     def download_link(self, sha256: str) -> str | None:
         """Return a link to one file."""
@@ -280,6 +280,11 @@ class S3BlobStore:
         self._known.discard(sha256)
         with self._call("DELETE", self._blob(sha256), "delete a file", accept=(404,)):
             pass
+
+
+def checksum_header(sha256: str) -> dict[str, str]:
+    """Return the header that makes S3 refuse any other bytes."""
+    return {"x-amz-checksum-sha256": _checksum(sha256)}
 
 
 def _checksum(sha256: str) -> str:

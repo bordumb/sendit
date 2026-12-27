@@ -5,7 +5,9 @@ Facts about the API are in `docs/provider-apis.md`.
 
 from __future__ import annotations
 
+import os
 import re
+import tomllib
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +30,7 @@ from ...ports.nodes import (
 )
 from ..agent.remote import AgentStart, Installer, Reach, make_key, ssh_reach
 from ..http import ApiError, JsonApi
+from ..secrets import CredentialError
 
 ENDPOINT = "https://api.runpod.io/v2"
 IMAGE = "runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404"
@@ -309,3 +312,19 @@ def _report(pod: dict[str, Any]) -> NodeReport:
         reference=pod["id"],
         detail=f"Runpod says {pod['status'].lower()}",
     )
+
+
+def find_key() -> str:
+    """Find the key where Runpod's own tools keep it.
+
+    Raises:
+        CredentialError: If there is none.
+    """
+    if key := os.environ.get("RUNPOD_API_KEY"):
+        return key.strip()
+    path = Path.home() / ".runpod/config.toml"
+    if path.is_file():
+        found = tomllib.loads(path.read_text()).get("apikey")
+        if isinstance(found, str) and found:
+            return found
+    raise CredentialError("no Runpod key was found. Set RUNPOD_API_KEY or run: runpodctl config")

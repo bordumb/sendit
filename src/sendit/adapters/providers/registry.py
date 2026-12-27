@@ -1,0 +1,84 @@
+"""Finding the adapter for a provider, built in or installed as a plugin."""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from importlib.metadata import entry_points
+from pathlib import Path
+from typing import Any
+
+from ...ports.nodes import AllocationPort
+from ..secrets import Credentials
+
+GROUP = "sendit.providers"
+# Each entry is "module:function". The function takes a `Context`.
+BUILT_IN = {
+    "local": "sendit.adapters.providers.registry:local",
+    "runpod": "sendit.adapters.providers.registry:runpod",
+}
+
+
+@dataclass(frozen=True)
+class Context:
+    """What an adapter gets to start with."""
+
+    name: str
+    folder: Path
+    credentials: Credentials
+    credential: str | None = None
+    region: str | None = None
+    options: Mapping[str, Any] = field(default_factory=dict)
+    store: Path | None = None
+    machines: Path | None = None
+
+    def secret(self, default: str) -> str:
+        """Resolve the provider's credential, or its usual one when none is configured."""
+        return self.credentials.resolve(self.credential or default)
+
+
+class UnknownProviderError(ValueError):
+    """No adapter has this name."""
+
+
+def names() -> list[str]:
+    """List every provider that can be used."""
+    return sorted({*BUILT_IN, *(entry.name for entry in entry_points(group=GROUP))})
+
+
+def build(context: Context) -> AllocationPort:
+    """Create the adapter for a provider.
+
+    Raises:
+        UnknownProviderError: If nothing is installed under that name.
+    """
+    factory: Callable[[Context], AllocationPort]
+    if context.name in BUILT_IN:
+        module, _, function = BUILT_IN[context.name].partition(":")
+        factory = getattr(importlib.import_module(module), function)
+    else:
+        found = [entry for entry in entry_points(group=GROUP) if entry.name == context.name]
+        if not found:
+            raise UnknownProviderError(
+                f"there is no provider {context.name!r}. Known: {', '.join(names())}"
+            )
+        factory = found[0].load()
+    context.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return factory(context)
+
+
+def local(context: Context) -> AllocationPort:
+    """Folders on this computer."""
+    from .local import LocalProvider
+
+    return LocalProvider(context.machines or context.folder, context.store)
+
+
+def runpod(context: Context) -> AllocationPort:
+    """Pods on Runpod."""
+    from .runpod import RunpodProvider, find_key
+
+    found = context.secret("ambient")
+    key = find_key() if found == "ambient" else found
+    return RunpodProvider(key, context.folder, **context.options)

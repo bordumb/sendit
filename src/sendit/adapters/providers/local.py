@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from ...domain.placement import NodeShape
 from ...domain.target import Target
 from ...ports.nodes import NodeReport, NodeRequest, NodeState, Offer, Protections
 from ..agent.binary import agent_binary
@@ -41,8 +42,17 @@ class LocalProvider:
         )
 
     def offers(self, target: Target) -> tuple[Offer, ...]:
-        """Local machines are free and always there."""
-        return tuple(Offer(gpus=size, hourly_usd=0.0, stock="high") for size in target.sizes)
+        """Local machines are free and always there. This one's real size is reported."""
+        found = json.loads(subprocess.run([agent_binary(), "probe"], capture_output=True).stdout)
+        cards = found["gpus"]
+        shape = NodeShape(
+            gpus=len(cards),
+            vram_gb=min((card["memory_gb"] for card in cards), default=None),
+            cpus=min(found["cpus"], target.node.cpus or found["cpus"]),
+            memory_gb=min(found["memory_gb"], target.node.memory_gb or found["memory_gb"]),
+            gpu_model=cards[0]["model"] if cards else None,
+        )
+        return (Offer(gpus=len(cards), hourly_usd=0.0, stock="high", shape=shape),)
 
     def request(self, request: NodeRequest) -> None:
         """Start an agent for each name."""
