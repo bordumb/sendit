@@ -1,6 +1,6 @@
 # sendit
 
-![alt text](docs/images/logo.png)
+<img src="docs/images/logo.png" alt="sendit logo" width="256" />
 
 Launch AI experiments with one command, run them anywhere from your laptop to a multi-GPU cluster, and get results you can defend.
 
