@@ -30,6 +30,8 @@ from ..ports.nodes import AllocationPort
 from ..ports.statistics import StatisticsPort
 from .commits import CommitStore, read_tree
 from .coordinator import Coordinator, RefusedError, commit_space
+from .dashboard import build_job_detail, build_machines, build_overview, slice_logs
+from .live import downsample_points
 from .reaper import Reaper, provider_key
 from .searching import trial_table
 from .state import JobState, RunState, blob
@@ -263,12 +265,71 @@ def _hello(service: Service, who: Grant, args: dict[str, Any]) -> Any:
 
 @operation("runs", Power.READ)
 def _runs(service: Service, who: Grant, args: dict[str, Any]) -> Any:
-    """List runs, newest first."""
+    """List runs, newest first, with optional filtering and pagination."""
+    del who
+    now, coordinator = service.clock(), service.coordinator
+    study_filter = (args.get("study") or "").strip().lower()
+    status_filter = (args.get("status") or "").strip().lower()
+    mode_filter = (args.get("mode") or "").strip().lower()
+    q_filter = (args.get("q") or "").strip().lower()
+    limit = max(1, min(int(args.get("limit", 20)), 500))
+    offset = max(0, int(args.get("offset", 0)))
+    paged = bool(args.get("paged", False))
+    with coordinator.lock:
+        matched = []
+        for run in reversed(coordinator.runs.values()):
+            state_label = "running" if run.active else (run.outcome or "done")
+            if study_filter and run.document.study.name.lower() != study_filter:
+                continue
+            if status_filter and state_label.lower() != status_filter:
+                continue
+            if mode_filter and run.mode.value.lower() != mode_filter:
+                continue
+            if q_filter and q_filter not in run.id.lower() and q_filter not in run.document.study.name.lower():
+                continue
+            matched.append(run_summary(run, now, coordinator.note(run.id)))
+    page = matched[offset : offset + limit]
+    if paged:
+        return {"runs": page, "total": len(matched), "limit": limit, "offset": offset}
+    return page
+
+
+@operation("overview", Power.READ)
+def _overview(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Return lightweight workspace KPIs, active runs, alerts, and paginated cross-run jobs."""
     del who
     now, coordinator = service.clock(), service.coordinator
     with coordinator.lock:
-        runs = list(reversed(coordinator.runs.values()))[: args.get("limit", 20)]
-        return [run_summary(run, now, coordinator.note(run.id)) for run in runs]
+        runs = list(coordinator.runs.values())
+        return build_overview(
+            runs,
+            coordinator.note,
+            now,
+            status=args.get("status"),
+            stage=args.get("stage"),
+            study=args.get("study"),
+            q=args.get("q"),
+            alerts_only=bool(args.get("alerts_only", False)),
+            limit=int(args.get("limit", 50)),
+            offset=int(args.get("offset", 0)),
+        )
+
+
+@operation("machines", Power.READ)
+def _machines(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Return paginated fleet history and cost-efficiency totals across runs."""
+    del who
+    now, coordinator = service.clock(), service.coordinator
+    with coordinator.lock:
+        runs = list(coordinator.runs.values())
+        return build_machines(
+            runs,
+            now,
+            active_only=bool(args.get("active_only", False)),
+            no_stock=bool(args.get("no_stock", False)),
+            limit=int(args.get("limit", 100)),
+            offset=int(args.get("offset", 0)),
+        )
 
 
 @operation("status", Power.READ)
@@ -285,12 +346,36 @@ def _status(service: Service, who: Grant, args: dict[str, Any]) -> Any:
 
 @operation("logs", Power.READ)
 def _logs(service: Service, who: Grant, args: dict[str, Any]) -> Any:
-    """Return log text after a position, for one job or a whole run."""
+    """Return log text after a position, or a bounded tail/offset page for one job or run."""
     del who
     run = service.run(args.get("run", ""))
     job_id = find_job(run, args["job"]) if args.get("job") else None
     rows = service.ledger.read_log(run.id, job_id, args.get("after", 0))
     keys = {state.job.id: state for state in run.jobs.values()}
+    events = [
+        {"job": state.job.key, **ev}
+        for state in run.jobs.values()
+        if job_id is None or state.job.id == job_id
+        for ev in visible_live(run, state).get("events", ())
+    ]
+    if args.get("tail") is not None or args.get("offset") is not None:
+        sliced = slice_logs(
+            rows,
+            run,
+            keys,
+            tail=args.get("tail"),
+            offset=args.get("offset"),
+            max_bytes=int(args.get("max_bytes", 262_144)),
+        )
+        return {
+            "run": run.id,
+            "after": rows[-1][0] if rows else args.get("after", 0),
+            "active": run.active,
+            "scores_hidden": scores_hidden(run),
+            "lines": [],
+            "events": events,
+            **sliced,
+        }
     return {
         "run": run.id,
         "after": rows[-1][0] if rows else args.get("after", 0),
@@ -303,12 +388,7 @@ def _logs(service: Service, who: Grant, args: dict[str, Any]) -> Any:
             }
             for _, job, attempt, text in rows
         ],
-        "events": [
-            {"job": state.job.key, **ev}
-            for state in run.jobs.values()
-            if job_id is None or state.job.id == job_id
-            for ev in visible_live(run, state).get("events", ())
-        ],
+        "events": events,
     }
 
 
@@ -381,6 +461,7 @@ def _metrics_op(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     wanted_arm = args.get("arm")
     wanted_seed = args.get("seed")
     full = bool(args.get("full", False))
+    max_points = int(args["max_points"]) if args.get("max_points") is not None else None
     now = service.clock()
     with service.coordinator.lock:
         run = service.run(args.get("run", ""))
@@ -443,7 +524,12 @@ def _metrics_op(service: Service, who: Grant, args: dict[str, Any]) -> Any:
                 "warning": warn_map.get(name),
             }
             if full:
-                row["points"] = pts or [{"step": None, "time": state.ended_at, "value": val}]
+                raw_series = pts or [{"step": None, "time": state.ended_at, "value": val}]
+                row["points"] = (
+                    downsample_points(raw_series, max_points)
+                    if max_points is not None
+                    else raw_series
+                )
             series.append(row)
             arm_key = state.job.arm or "(default)"
             arm_buckets.setdefault((arm_key, name), []).append(val)
@@ -769,24 +855,7 @@ def _snapshot(service: Service) -> list[RunState]:
         return list(service.coordinator.runs.values())
 
 
-@operation("files", Power.READ)
-def _files(service: Service, who: Grant, args: dict[str, Any]) -> Any:
-    """List saved output files, result records, and checkpoints for a run (read-only)."""
-    del who
-    with service.coordinator.lock:
-        run = service.run(args.get("run", ""))
-        if run_hides(run):
-            raise RefusedError(
-                f"run {run.id} is still going, and its scores and outputs stay hidden until every "
-                "job finishes. Look early with: sendit status --peek"
-            )
-        only_job = find_job(run, args["job"]) if args.get("job") else None
-        states = [
-            state
-            for state in run.jobs.values()
-            if only_job is None or state.job.id == only_job
-        ]
-
+def _collect_files_for_states(service: Service, states: list[JobState]) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     for state in states:
         job_key = state.job.key
@@ -888,7 +957,56 @@ def _files(service: Service, who: Grant, args: dict[str, Any]) -> Any:
                         "stored": service.blobs.has(ref.sha256),
                     }
                 )
-    return {"run": run.id, "study": run.document.study.name, "files": entries}
+    return entries
+
+
+@operation("files", Power.READ)
+def _files(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """List saved output files, result records, and checkpoints for a run (read-only)."""
+    del who
+    with service.coordinator.lock:
+        run = service.run(args.get("run", ""))
+        if run_hides(run):
+            raise RefusedError(
+                f"run {run.id} is still going, and its scores and outputs stay hidden until every "
+                "job finishes. Look early with: sendit status --peek"
+            )
+        only_job = find_job(run, args["job"]) if args.get("job") else None
+        states = [
+            state
+            for state in run.jobs.values()
+            if only_job is None or state.job.id == only_job
+        ]
+    return {"run": run.id, "study": run.document.study.name, "files": _collect_files_for_states(service, states)}
+
+
+@operation("job_detail", Power.READ)
+def _job_detail(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Return full inspector detail for a single job, respecting confirm anti-peeking."""
+    max_points = max(10, min(int(args.get("max_points", 500)), 2000))
+    now = service.clock()
+    with service.coordinator.lock:
+        run = service.run(args.get("run", ""))
+        job_id = find_job(run, args["job"])
+        state = run.jobs[job_id]
+        hidden = scores_hidden(run)
+        note = service.coordinator.note(run.id)
+
+    metrics_payload = _metrics_op(
+        service,
+        who,
+        {"run": run.id, "job": state.job.id, "full": True, "max_points": max_points},
+    )
+    files = [] if hidden else _collect_files_for_states(service, [state])
+    return build_job_detail(
+        run,
+        state,
+        now,
+        note,
+        series=metrics_payload["series"],
+        files=files,
+        files_hidden=hidden,
+    )
 
 
 @operation("refresh_env", Power.ADMIN)

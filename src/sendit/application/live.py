@@ -309,3 +309,44 @@ def format_metric(value: float, spec: MetricSpec | None = None) -> str:
         except (TypeError, ValueError):
             pass
     return f"{value:.4g}"
+
+
+def downsample_points(
+    points: Sequence[Mapping[str, Any]], max_points: int = 500
+) -> list[dict[str, Any]]:
+    """Reduce a time series to at most `max_points` while preserving min/max spikes and endpoints."""
+    items = [dict(pt) for pt in points]
+    if max_points <= 0 or len(items) <= max_points:
+        return items
+    if max_points <= 2:
+        return [items[0], items[-1]] if max_points == 2 else [items[-1]]
+    interior = items[1:-1]
+    buckets = max(1, (max_points - 2) // 2)
+    out: list[dict[str, Any]] = [items[0]]
+    n = len(interior)
+    for b in range(buckets):
+        lo_idx = (b * n) // buckets
+        hi_idx = ((b + 1) * n) // buckets
+        chunk = interior[lo_idx:hi_idx]
+        if not chunk:
+            continue
+        min_i = 0
+        max_i = 0
+        min_v = float(chunk[0]["value"])
+        max_v = min_v
+        for idx, pt in enumerate(chunk[1:], start=1):
+            val = float(pt["value"])
+            if val < min_v:
+                min_v, min_i = val, idx
+            if val > max_v:
+                max_v, max_i = val, idx
+        if min_i == max_i:
+            out.append(chunk[min_i])
+        elif min_i < max_i:
+            out.append(chunk[min_i])
+            out.append(chunk[max_i])
+        else:
+            out.append(chunk[max_i])
+            out.append(chunk[min_i])
+    out.append(items[-1])
+    return out[:max_points]

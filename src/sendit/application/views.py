@@ -249,7 +249,8 @@ def run_summary(run: RunState, now: float, note: str = "") -> dict[str, Any]:
     }
 
 
-def _job(run: RunState, state: JobState, now: float | None = None) -> dict[str, Any]:
+def job_view(run: RunState, state: JobState, now: float | None = None) -> dict[str, Any]:
+    """Return one job's safe, plain-JSON summary view."""
     failure = state.failure if state.status is not JobStatus.DONE else None
     item: dict[str, Any] = {
         "key": state.job.key,
@@ -299,7 +300,8 @@ def _node_cuda(node: NodeInfo) -> str | None:
     return None
 
 
-def _node(node: NodeInfo) -> dict[str, Any]:
+def node_view(node: NodeInfo) -> dict[str, Any]:
+    """Return one machine's safe, plain-JSON summary view."""
     out: dict[str, Any] = {
         "name": node.name,
         "status": node.status.value,
@@ -328,8 +330,8 @@ def run_detail(run: RunState, now: float, note: str = "") -> dict[str, Any]:
     """Return everything about a run that fits on a screen or in a program."""
     detail = {
         **run_summary(run, now, note),
-        "job_list": [_job(run, state, now) for state in run.jobs.values()],
-        "machines": [_node(node) for node in run.nodes.values()],
+        "job_list": [job_view(run, state, now) for state in run.jobs.values()],
+        "machines": [node_view(node) for node in run.nodes.values()],
         "target": run.target.model_dump(mode="json", exclude_defaults=True),
     }
     if run.document.metrics:

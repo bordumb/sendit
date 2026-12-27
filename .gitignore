@@ -11,4 +11,6 @@ runs/
 .env
 agent/target/
 src/sendit/adapters/agent/bin/
+src/sendit/adapters/ui/dist/
+frontend/node_modules/
 /experiments/

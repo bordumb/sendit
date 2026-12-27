@@ -718,6 +718,41 @@ def attach(run: RunName = "", json_: Json = False) -> int:
         return follow(client, client.status(run)["run"], json_=json_)
 
 
+@app.command()
+def ui(
+    port: Annotated[
+        int | None,
+        typer.Option("--port", "-p", help="Local port on 127.0.0.1 (default 8484 or next free)"),
+    ] = None,
+    no_open: Annotated[
+        bool,
+        typer.Option("--no-open", help="Print the login URL without opening a browser tab"),
+    ] = False,
+) -> None:
+    """Open the read-only localhost dashboard in your browser."""
+    import time as _time
+    import webbrowser
+
+    from ..ui.server import ClientUIBackend, start_ui_server
+
+    server = start_ui_server(
+        ClientUIBackend(Path.cwd()),
+        port=8484 if port is None else port,
+        strict_port=port is not None,
+    )
+    try:
+        show.say(f"Dashboard (read-only): {server.auth_url}", "bold")
+        show.say("Press Ctrl+C to stop the dashboard (background runs continue).", "dim")
+        if not no_open:
+            webbrowser.open(server.auth_url)
+        while True:
+            _time.sleep(0.5)
+    except KeyboardInterrupt:
+        show.say("\nStopped dashboard.")
+    finally:
+        server.close()
+
+
 _MAX_CAT_BYTES = 2 * 1024 * 1024
 
 
