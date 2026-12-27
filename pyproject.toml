@@ -1,7 +1,7 @@
 [project]
 name = "sendit"
 version = "0.1.0"
-description = "Type-driven hexagonal toolkit for local and ephemeral cloud research experiments"
+description = "Launch AI experiments anywhere, from a laptop to a multi-GPU cluster, with results you can defend"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [

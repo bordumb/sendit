@@ -1,8 +1,8 @@
 # sendit
 
-Type-driven hexagonal toolkit for reproducible research experiments across local CPU/GPU, ephemeral CPU fleets, and multi-GPU cloud clusters.
+Launch AI experiments with one command, run them anywhere from your laptop to a multi-GPU cluster, and get results you can defend.
 
-Write an experiment as plain Python. Run it on your laptop, your own machines or a cloud, without changing it.
+Write your experiment as plain Python and describe it in one short, type-checked study file. `sendit` finds the machines, shares out the work, saves checkpoints, recovers from failures and shuts everything down when it is done. To move from your laptop to your own servers, a rented cloud GPU or a shared cluster, you change the target and leave the experiment alone. When an idea looks promising, the same tool helps you test it properly: it tunes every method equally, fixes the plan before you see results, keeps test data sealed, and reports every run, including the ones that failed.
 
 ## Start
 
@@ -18,8 +18,8 @@ uv run sendit run study.toml
 
 ## What it does
 
-- **Survives.** Close the laptop, lose a machine or crash the coordinator. Jobs resume from their last checkpoint
-- **Never overspends.** Paid runs need a budget, and four separate mechanisms stop machines
+- **Survives failures.** Lose a machine and its jobs resume elsewhere from their last checkpoint. Cloud runs can continue with your laptop closed
+- **Watches the bill.** Paid runs need a budget, and leftover machines are found and shut down
 - **Reuses results.** Add a seed and only that seed runs. Change a dataset and only its readers rerun
 - **Finds GPUs.** Ask for 6 GPUs in any shape: 6 machines with 1, 2 with 3, or 1 with 6
 - **Keeps you honest.** Frozen plans, sealed test data, equal tuning and reports that cannot hide failed runs
@@ -43,16 +43,10 @@ Choose a target file with `--target targets/NAME.toml`:
 4. `sendit run study.toml --confirm` runs it, with scores hidden until the end
 5. `sendit audit study.toml`, then `sendit report study.toml`
 
-## Work on it
+## Learn more
 
-The agent is Rust, so building it needs `cargo`:
+- [Launching and running experiments](docs/specs/0001_initial_spec.md)
+- [Experiments you can trust](docs/specs/0002_scientific_rigor.md)
+- [Provider notes](docs/provider-apis.md)
 
-```bash
-scripts/build_agents.sh
-```
-
-```bash
-uv run pytest -n 4
-```
-
-The design is in [0001](docs/specs/0001_initial_spec.md) and [0002](docs/specs/0002_scientific_rigor.md). The provider facts are in [provider-apis.md](docs/provider-apis.md).
+To work on `sendit` itself, install `cargo`, run `scripts/build_agents.sh`, then `uv run pytest -n 4`.
