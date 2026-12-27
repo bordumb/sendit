@@ -1,14 +1,13 @@
 //! Running one attempt: fetch files, start Python, watch it, save what it made.
 
-use crate::agent::Agent;
-use crate::blobs::hex;
+use crate::agent::{Agent, Handle, Stop};
 use crate::clock;
 use crate::compile::VARIABLES;
-use crate::machine;
+use crate::machine::{self, Exit};
+use crate::prepare::{self, KEPT_ENV, Problem, machine_problem};
 use crate::seal;
-use crate::wire::{BlobSource, EnvironmentSetup, JobOrder, Preparation};
+use crate::wire::{BlobSource, JobOrder};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -16,7 +15,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,114 +23,6 @@ use std::time::Duration;
 pub const SHIM: &str = include_str!("../shim/sendit_shim.py");
 const POLL: Duration = Duration::from_millis(50);
 const LOG_EVENT_LIMIT: usize = 16 << 20;
-const KEPT_ENV: [&str; 14] = [
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "LC_ALL",
-    "TMPDIR",
-    "TZ",
-    "LD_LIBRARY_PATH",
-    "CUDA_HOME",
-    "NVIDIA_VISIBLE_DEVICES",
-    "NVIDIA_DRIVER_CAPABILITIES",
-    "SSL_CERT_FILE",
-];
-
-/// Why an attempt ended without a result.
-pub struct Problem {
-    pub kind: &'static str,
-    pub message: String,
-    pub traceback: String,
-}
-
-impl Problem {
-    fn new(kind: &'static str, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into(), traceback: String::new() }
-    }
-}
-
-fn machine_problem(what: &str) -> impl Fn(io::Error) -> Problem + '_ {
-    move |error| Problem::new("node_fault", format!("{what}: {error}"))
-}
-
-#[derive(Clone)]
-pub struct Stop {
-    pub reason: String,
-    pub grace: f64,
-    pub checkpoint: bool,
-}
-
-/// The parts of a running attempt that other threads may touch.
-#[derive(Default)]
-pub struct Handle {
-    pub pid: AtomicI32,
-    stop: Mutex<Option<Stop>>,
-    over_memory: Mutex<Option<String>>,
-    peak_gpu_mib: Mutex<f64>,
-    /// Readings of how busy the job's GPUs are: how many, and their sum in percent.
-    gpu_busy: Mutex<(u32, f64)>,
-    pub gpus: Vec<u32>,
-    ranks: Mutex<Vec<UnixStream>>,
-    vram_limit_mib: Option<f64>,
-}
-
-impl Handle {
-    pub fn new(vram_limit_mib: Option<f64>, gpus: Vec<u32>) -> Self {
-        Self { vram_limit_mib, gpus, ..Self::default() }
-    }
-
-    pub fn stop(&self, stop: Stop) {
-        let mut slot = self.stop.lock().unwrap();
-        // A second, shorter deadline replaces the first. A longer one does not.
-        if slot.as_ref().is_none_or(|old| stop.grace < old.grace) {
-            *slot = Some(stop);
-        }
-    }
-
-    fn stopping(&self) -> Option<Stop> {
-        self.stop.lock().unwrap().clone()
-    }
-
-    pub fn ask_for_checkpoint(&self) {
-        for rank in self.ranks.lock().unwrap().iter_mut() {
-            let _ = rank.write_all(b"{\"type\":\"checkpoint_due\"}\n");
-        }
-    }
-
-    pub fn ask_for_stopping(&self, reason: &str, checkpoint: bool) {
-        let msg = json!({ "type": "stopping", "reason": reason, "checkpoint": checkpoint });
-        let line = format!("{msg}\n");
-        for rank in self.ranks.lock().unwrap().iter_mut() {
-            let _ = rank.write_all(line.as_bytes());
-        }
-    }
-
-    pub fn note_gpu_busy(&self, percent: f64) {
-        let mut busy = self.gpu_busy.lock().unwrap();
-        *busy = (busy.0 + 1, busy.1 + percent);
-    }
-
-    fn mean_busy(&self) -> Option<f64> {
-        let (count, sum) = *self.gpu_busy.lock().unwrap();
-        (count > 0).then(|| sum / f64::from(count))
-    }
-
-    pub fn note_gpu_use(&self, mib: f64) {
-        let mut peak = self.peak_gpu_mib.lock().unwrap();
-        *peak = peak.max(mib);
-        if let Some(limit) = self.vram_limit_mib.filter(|limit| mib > limit * 1.02) {
-            self.over_memory.lock().unwrap().get_or_insert(format!(
-                "used {:.1} GB of GPU memory after asking for {:.1} GB",
-                mib / 1024.0,
-                limit / 1024.0
-            ));
-        }
-    }
-}
 
 enum Said {
     Hello,
@@ -152,6 +43,19 @@ struct Work {
     opened: Vec<PathBuf>,
 }
 
+/// Start an attempt in the background. Asking twice for the same one starts it once.
+pub fn start(agent: &Arc<Agent>, order: JobOrder) -> Result<(), String> {
+    let Some(handle) = agent.accept_job(&order)? else {
+        return Ok(());
+    };
+    let agent = agent.clone();
+    std::thread::spawn(move || {
+        run(&agent, &order, &handle);
+        agent.finish_job(&order.job_id, order.attempt);
+    });
+    Ok(())
+}
+
 /// Run an attempt from start to finish and record exactly one ending.
 pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
     let job = (order.job_id.as_str(), order.attempt);
@@ -159,7 +63,7 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
     let log_path = agent.dir.join("logs").join(format!("{}-{}.log", order.job_id, order.attempt));
     let mut waited = 0.0;
     let mut metrics_log: Option<BlobSource> = None;
-    let outcome = prepare(agent, order).and_then(|work| {
+    let outcome = prepare_work(agent, order).and_then(|work| {
         let result = wait_for_compiler(agent, order, handle, &mut waited)
             .and_then(|leads| supervise(agent, order, handle, &work, &log_path, leads));
         if let Some(group) = &order.compile_group {
@@ -183,7 +87,7 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
     let log = agent.blobs.store_path(&log_path).ok();
     let usage = json!({
         "seconds": clock::steady() - began,
-        "peak_gpu_gb": *handle.peak_gpu_mib.lock().unwrap() / 1024.0,
+        "peak_gpu_gb": handle.peak_gpu_mib() / 1024.0,
         "gpu_percent": handle.mean_busy(),
         "gpus": order.gpus.len(),
         "compile_wait": waited,
@@ -243,7 +147,7 @@ fn wait_for_compiler(
     }
 }
 
-fn prepare(agent: &Agent, order: &JobOrder) -> Result<Work, Problem> {
+fn prepare_work(agent: &Agent, order: &JobOrder) -> Result<Work, Problem> {
     let missing: Vec<&str> =
         order.secret_names.iter().filter(|n| !agent.has_secret(n)).map(String::as_str).collect();
     if !missing.is_empty() {
@@ -258,8 +162,13 @@ fn prepare(agent: &Agent, order: &JobOrder) -> Result<Work, Problem> {
     let scratch = folder.join("scratch");
     fs::create_dir_all(&scratch).map_err(&local)?;
     fs::create_dir_all(agent.dir.join("logs")).map_err(&local)?;
-    let code = order.code.as_ref().map(|blob| agent.unpack(blob)).transpose().map_err(transfer)?;
-    let python = agent.python(order.setup.as_ref(), &order.python)?;
+    let code = order
+        .code
+        .as_ref()
+        .map(|blob| prepare::unpack(agent, blob))
+        .transpose()
+        .map_err(transfer)?;
+    let python = prepare::python(agent, order.setup.as_ref(), &order.python)?;
     let mut work = Work {
         folder: folder.clone(),
         scratch,
@@ -540,10 +449,22 @@ fn supervise(
         std::thread::spawn(move || send_checkpoints(&agent, (&id, attempt), &uploads, &finishing))
     };
     let mut watcher = Watcher { agent, order, logs, metrics: Vec::new(), flushed: clock::steady() };
-    let ended = watch(&mut watcher, handle, &listener, work, pid, &tell, &hear, upload, compiles);
-    kill_all(pid);
+    let ended = watch(
+        &mut watcher,
+        WatchContext {
+            handle,
+            listener: &listener,
+            work,
+            pid,
+            tell: &tell,
+            hear: &hear,
+            upload,
+            compiles,
+        },
+    );
+    machine::kill_all(pid);
     let _ = fs::remove_file(&socket);
-    handle.ranks.lock().unwrap().clear();
+    handle.clear_ranks();
     for reader in readers {
         let _ = reader.join();
     }
@@ -556,36 +477,37 @@ fn supervise(
     save_outputs(agent, order, work, result)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn watch(
-    watcher: &mut Watcher,
-    handle: &Arc<Handle>,
-    listener: &UnixListener,
-    work: &Work,
+struct WatchContext<'a> {
+    handle: &'a Arc<Handle>,
+    listener: &'a UnixListener,
+    work: &'a Work,
     pid: i32,
-    tell: &Sender<Said>,
-    hear: &Receiver<Said>,
+    tell: &'a Sender<Said>,
+    hear: &'a Receiver<Said>,
     upload: Sender<(i64, String, BlobSource)>,
-    mut compiles: bool,
-) -> Result<Value, Problem> {
+    compiles: bool,
+}
+
+fn watch(watcher: &mut Watcher, mut ctx: WatchContext<'_>) -> Result<Value, Problem> {
     let order = watcher.order;
     let began = clock::steady();
-    let context = context(order, work);
+    let context = context(order, ctx.work);
     let mut checkpoint_at = began;
     let mut greeted = false;
     let mut result = None;
     let mut problem: Option<Problem> = None;
     let mut stopping: Option<(f64, f64, Stop)> = None;
-    let programs = if compiles { watcher.agent.compiled.look().0 } else { 0 };
+    let programs = if ctx.compiles { watcher.agent.compiled.look().0 } else { 0 };
     let mut looked = began;
     loop {
-        if let Ok((stream, _)) = listener.accept() {
-            let reader = serve_rank(watcher.agent, stream, &context, handle, tell, &upload);
+        if let Ok((stream, _)) = ctx.listener.accept() {
+            let reader =
+                serve_rank(watcher.agent, stream, &context, ctx.handle, ctx.tell, &ctx.upload);
             if let Err(error) = reader {
                 problem.get_or_insert(machine_problem("could not talk to Python")(error));
             }
         }
-        while let Ok(said) = hear.try_recv() {
+        while let Ok(said) = ctx.hear.try_recv() {
             match said {
                 Said::Hello => greeted = true,
                 Said::Metric(point) => {
@@ -596,7 +518,7 @@ fn watch(
                 Said::CheckpointAt(at, stop_after) => {
                     checkpoint_at = at;
                     if stop_after && stopping.is_none() {
-                        end_politely(pid, 5.0);
+                        machine::end_politely(ctx.pid, 5.0);
                         return Err(Problem::new(
                             "timeout",
                             "checkpoint check: stopped after checkpoint to test resume",
@@ -611,22 +533,22 @@ fn watch(
             }
         }
         watcher.flush(false);
-        if compiles && clock::steady() - looked > 2.0 {
+        if ctx.compiles && clock::steady() - looked > 2.0 {
             let training = looked == f64::MIN;
             looked = clock::steady();
             if training || watcher.agent.compiled.settled(programs) {
-                compiles = false;
+                ctx.compiles = false;
                 watcher.announce_compiled(looked - began, programs);
             }
         }
-        if let Some(text) = handle.over_memory.lock().unwrap().take() {
+        if let Some(text) = ctx.handle.take_over_memory() {
             return Err(Problem::new("gpu_memory", text));
         }
-        if let Some(status) = exit_status(pid) {
+        if let Some(status) = machine::exit_status(ctx.pid) {
             // Give the socket reader a moment to pass on the last message.
             let patience = clock::steady() + 2.0;
             while result.is_none() && problem.is_none() && clock::steady() < patience {
-                match hear.recv_timeout(POLL) {
+                match ctx.hear.recv_timeout(POLL) {
                     Ok(Said::Result(value)) => result = Some(value),
                     Ok(Said::Error(error)) => problem = Some(error),
                     Ok(Said::Metric(point)) => watcher.metrics.push(point),
@@ -643,25 +565,25 @@ fn watch(
         }
         let now = clock::steady();
         if stopping.is_none()
-            && let Some(stop) = handle.stop.lock().unwrap().clone()
+            && let Some(stop) = ctx.handle.stopping()
         {
             let want_ckpt = stop.checkpoint && order.checkpoint_on_preempt;
-            handle.ask_for_stopping(&stop.reason, want_ckpt);
+            ctx.handle.ask_for_stopping(&stop.reason, want_ckpt);
             stopping = Some((now, now + stop.grace, stop));
         }
         if let Some((asked, deadline, stop)) = &stopping {
             let saved = stop.checkpoint && checkpoint_at > *asked;
             if saved || now >= *deadline || !stop.checkpoint {
-                end_politely(pid, stop.grace.min(5.0));
+                machine::end_politely(ctx.pid, stop.grace.min(5.0));
                 return Err(stopped(stop));
             }
         } else if now - began > order.timeout as f64 {
-            end_politely(pid, 5.0);
+            machine::end_politely(ctx.pid, 5.0);
             return Err(Problem::new("timeout", format!("ran past its {}s limit", order.timeout)));
         } else if let Some(every) = order.checkpoint_every
             && now - checkpoint_at >= every as f64
         {
-            handle.ask_for_checkpoint();
+            ctx.handle.ask_for_checkpoint();
             checkpoint_at = now;
         }
         std::thread::sleep(POLL);
@@ -715,7 +637,7 @@ fn serve_rank(
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     writeln!(stream, "{context}")?;
-    handle.ranks.lock().unwrap().push(stream.try_clone()?);
+    handle.add_rank(stream.try_clone()?);
     let (agent, tell, upload) = (agent.clone(), tell.clone(), upload.clone());
     std::thread::spawn(move || {
         let Ok(input) = stream.try_clone() else { return };
@@ -887,307 +809,4 @@ fn follow(
             line.clear();
         }
     })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Exit {
-    Code(i32),
-    Signal(i32),
-}
-
-fn exit_status(pid: i32) -> Option<Exit> {
-    let mut status = 0;
-    // SAFETY: `status` is writable and `pid` is a child nobody else waits for.
-    let found = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-    if found == 0 {
-        None
-    } else if libc::WIFSIGNALED(status) {
-        Some(Exit::Signal(libc::WTERMSIG(status)))
-    } else {
-        Some(Exit::Code(libc::WEXITSTATUS(status)))
-    }
-}
-
-fn signal_all(pid: i32, signal: i32) {
-    let parents = machine::parents();
-    let family: Vec<i32> = parents
-        .keys()
-        .copied()
-        .filter(|&p| p != pid && machine::descends_from(p, pid, &parents))
-        .collect();
-    // SAFETY: kill has no memory effects. The child leads its own group.
-    unsafe {
-        libc::kill(-pid, signal);
-        for member in family {
-            libc::kill(member, signal);
-        }
-    }
-}
-
-/// Ask a job to end, then force it. The caller has already waited for a checkpoint.
-fn end_politely(pid: i32, patience: f64) {
-    signal_all(pid, libc::SIGTERM);
-    let deadline = clock::steady() + patience;
-    while clock::steady() < deadline {
-        if exit_status(pid).is_some() {
-            break;
-        }
-        std::thread::sleep(POLL);
-    }
-    kill_all(pid);
-}
-
-pub fn kill_all(pid: i32) {
-    signal_all(pid, libc::SIGKILL);
-    for _ in 0..100 {
-        if exit_status(pid).is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Run a command with a time limit and return its combined output.
-pub fn run_command(mut command: Command, timeout: u64) -> Result<(bool, String), Problem> {
-    let mut out = tempfile_like()?;
-    let copy = out.try_clone().map_err(machine_problem("could not capture output"))?;
-    let other = out.try_clone().map_err(machine_problem("could not capture output"))?;
-    command.stdin(Stdio::null()).stdout(copy).stderr(other);
-    // SAFETY: setsid is async-signal-safe and touches no memory.
-    unsafe {
-        command.pre_exec(
-            || {
-                if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
-            },
-        )
-    };
-    let child = command.spawn().map_err(|error| {
-        Problem::new("node_fault", format!("could not start {:?}: {error}", command.get_program()))
-    })?;
-    let pid = child.id() as i32;
-    let deadline = clock::steady() + timeout as f64;
-    let status = loop {
-        if let Some(status) = exit_status(pid) {
-            break Some(status);
-        }
-        if clock::steady() > deadline {
-            kill_all(pid);
-            break None;
-        }
-        std::thread::sleep(POLL);
-    };
-    use std::io::Seek;
-    let mut text = Vec::new();
-    let _ = out.rewind();
-    let _ = out.read_to_end(&mut text);
-    let mut text = String::from_utf8_lossy(&text).into_owned();
-    if status.is_none() {
-        text.push_str(&format!("\n[stopped after {timeout}s]"));
-    }
-    Ok((status == Some(Exit::Code(0)), text))
-}
-
-fn tempfile_like() -> Result<File, Problem> {
-    let path = std::env::temp_dir().join(format!("sendit-{}", seal::random_key()));
-    let file = OpenOptions::new().read(true).append(true).create_new(true).open(&path);
-    let _ = fs::remove_file(&path);
-    file.map_err(machine_problem("could not capture output"))
-}
-
-impl Agent {
-    /// Unpack a code bundle once and reuse the folder.
-    pub fn unpack(&self, blob: &BlobSource) -> io::Result<PathBuf> {
-        self.blobs.ensure(blob)?;
-        let target = self.dir.join("code").join(&blob.sha256);
-        let _one_at_a_time = self.building.lock().unwrap();
-        if target.is_dir() {
-            return Ok(target);
-        }
-        let partial = self.dir.join("code").join(format!(".{}", blob.sha256));
-        let _ = fs::remove_dir_all(&partial);
-        fs::create_dir_all(&partial)?;
-        let stream = flate2::read::GzDecoder::new(self.blobs.open(&blob.sha256)?);
-        tar::Archive::new(stream).unpack(&partial)?;
-        fs::rename(&partial, &target)?;
-        Ok(target)
-    }
-
-    /// Build the Python environment once, then return the interpreter to use.
-    pub fn python(
-        &self,
-        setup: Option<&EnvironmentSetup>,
-        fallback: &[String],
-    ) -> Result<Vec<String>, Problem> {
-        let Some(setup) = setup else { return Ok(fallback.to_vec()) };
-        let _one_at_a_time = self.setting_up.lock().unwrap();
-        // Layer B: verify pre-baked venv `.sendit-env.json` against exact lockfile SHA-256.
-        if let (Some(baked), Some(expected_lock)) = (&setup.baked_venv, &setup.lock_sha256) {
-            let baked_path = Path::new(baked);
-            let meta_path = baked_path.join(".sendit-env.json");
-            let py_path = baked_path.join("bin/python");
-            if py_path.is_file()
-                && let Ok(raw) = fs::read_to_string(&meta_path)
-                && let Ok(meta) = serde_json::from_str::<Value>(&raw)
-                && meta["lock_sha256"].as_str() == Some(expected_lock.as_str())
-            {
-                return Ok(vec![py_path.to_string_lossy().into_owned()]);
-            }
-            eprintln!(
-                "baked_image is stale or missing for current lockfile; falling back to runtime install — run 'sendit image bake' to update"
-            );
-        }
-        // Layer A: optional shared cache volume (UV_CACHE_DIR + atomic `.complete` venv).
-        let cache_root = setup
-            .cache_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .filter(|root| fs::create_dir_all(root.join("venvs")).is_ok());
-        if let Some(root) = &cache_root {
-            prune_stale_tmp_dirs(&root.join("venvs"), Duration::from_secs(1800));
-            let shared_env = root.join("venvs").join(&setup.key);
-            let complete = shared_env.join(".complete");
-            if complete.is_file()
-                && let Ok(marker) = fs::read_to_string(&complete)
-                && setup.lock_sha256.as_ref().is_none_or(|want| marker.trim() == want.as_str())
-                && shared_env.join(&setup.python).is_file()
-            {
-                return Ok(vec![shared_env.join(&setup.python).to_string_lossy().into_owned()]);
-            }
-        }
-        let target_folder = cache_root
-            .as_ref()
-            .map(|root| root.join("venvs").join(&setup.key))
-            .unwrap_or_else(|| self.dir.join("env").join(&setup.key));
-        let ready = if cache_root.is_some() {
-            target_folder.join(".complete")
-        } else {
-            target_folder.join(".ready")
-        };
-        if !ready.exists() {
-            let local = machine_problem("could not build the environment");
-            let staging = if cache_root.is_some() {
-                target_folder.parent().unwrap_or(&self.dir).join(format!(
-                    "{}.tmp.{}",
-                    setup.key,
-                    std::process::id()
-                ))
-            } else {
-                target_folder.clone()
-            };
-            let _ = fs::remove_dir_all(&staging);
-            fs::create_dir_all(&staging).map_err(&local)?;
-            let source = self
-                .unpack(&setup.archive)
-                .map_err(|error| Problem::new("transfer", error.to_string()))?;
-            for entry in fs::read_dir(source).map_err(&local)?.flatten() {
-                fs::copy(entry.path(), staging.join(entry.file_name())).map_err(&local)?;
-            }
-            let mut command = Command::new(&setup.command[0]);
-            command.args(&setup.command[1..]).current_dir(&staging);
-            if let Some(root) = &cache_root
-                && setup.uv_cache
-            {
-                let uv_dir = root.join("uv");
-                if fs::create_dir_all(&uv_dir).is_ok() {
-                    command.env("UV_CACHE_DIR", &uv_dir);
-                }
-            }
-            let (ok, text) = run_command(command, 3600)?;
-            if !ok {
-                if cache_root.is_some() {
-                    let _ = fs::remove_dir_all(&staging);
-                }
-                return Err(Problem {
-                    kind: "preflight",
-                    message: "the Python environment could not be built".into(),
-                    traceback: tail(&text),
-                });
-            }
-            let marker_body = setup.lock_sha256.as_deref().unwrap_or("");
-            if cache_root.is_some() {
-                fs::write(staging.join(".complete"), marker_body).map_err(&local)?;
-                if fs::rename(&staging, &target_folder).is_err() {
-                    let _ = fs::remove_dir_all(&staging);
-                    if !target_folder.join(".complete").is_file() {
-                        return Err(Problem::new(
-                            "node_fault",
-                            "could not publish cached environment",
-                        ));
-                    }
-                }
-            } else {
-                fs::write(&ready, marker_body).map_err(&local)?;
-            }
-        }
-        Ok(vec![target_folder.join(&setup.python).to_string_lossy().into_owned()])
-    }
-
-    /// Run the self-test that a machine must pass before it gets work.
-    pub fn check(&self, plan: &Preparation) -> Result<String, Problem> {
-        let code = plan
-            .code
-            .as_ref()
-            .map(|blob| self.unpack(blob))
-            .transpose()
-            .map_err(|error| Problem::new("transfer", error.to_string()))?;
-        let python = self.python(plan.setup.as_ref(), &plan.python)?;
-        if let Some(saved) = &plan.compiled {
-            // Only a head start. Without it the first job compiles as usual.
-            let _ = self.compiled.restore(&self.blobs, saved);
-        }
-        let mut words = plan.command.clone();
-        if words.first().is_some_and(|w| w == "python" || w == "python3") && !python.is_empty() {
-            words.splice(0..1, python);
-        }
-        if words.is_empty() {
-            return Ok(String::new());
-        }
-        let mut command = Command::new(&words[0]);
-        command.args(&words[1..]).env_clear();
-        for name in KEPT_ENV {
-            if let Ok(value) = std::env::var(name) {
-                command.env(name, value);
-            }
-        }
-        command.env("PYTHONDONTWRITEBYTECODE", "1").envs(&plan.env);
-        if let Some(code) = &code {
-            command.env("PYTHONPATH", code).current_dir(code);
-        }
-        let (ok, text) = run_command(command, plan.timeout)?;
-        if ok {
-            return Ok(tail(&text));
-        }
-        Err(Problem {
-            kind: "preflight",
-            message: "the self-test failed".into(),
-            traceback: self.hide_secrets(&tail(&text)),
-        })
-    }
-}
-
-fn tail(text: &str) -> String {
-    let start = text.len().saturating_sub(8000);
-    let start = (start..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
-    text[start..].to_owned()
-}
-
-/// Lazily prune stale `.tmp.*` staging directories left by crashed pods.
-fn prune_stale_tmp_dirs(parent: &Path, max_age: Duration) {
-    let Ok(entries) = fs::read_dir(parent) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().contains(".tmp.") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else { continue };
-        let Ok(modified) = meta.modified() else { continue };
-        if modified.elapsed().is_ok_and(|age| age >= max_age) {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-/// A short, stable name for a folder, used for socket paths, which must be short.
-pub fn short_name(path: &Path) -> String {
-    hex(&Sha256::digest(path.as_os_str().as_encoded_bytes()))[..16].to_owned()
 }
