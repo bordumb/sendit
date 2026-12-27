@@ -10,13 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from ...ports.nodes import AllocationPort
-from ..secrets import Credentials
+from ..files import write_atomic
+from ..secrets import WORDS, Credentials
 
 GROUP = "sendit.providers"
 # Each entry is "module:function". The function takes a `Context`.
 BUILT_IN = {
     "local": "sendit.adapters.providers.registry:local",
     "runpod": "sendit.adapters.providers.registry:runpod",
+    "ssh": "sendit.adapters.providers.registry:ssh",
 }
 
 
@@ -68,6 +70,20 @@ def build(context: Context) -> AllocationPort:
     return factory(context)
 
 
+def find_credential(where: str, reference: str | None, credentials: Credentials) -> str | None:
+    """Return the value to carry to another host, or nothing if the reference works anywhere.
+
+    `where` is a place in `sendit.toml` such as `providers.runpod`.
+    """
+    if where == "providers.runpod" and reference in (None, "ambient"):
+        from .runpod import find_key
+
+        return find_key()
+    if reference is None or reference in WORDS:
+        return None
+    return credentials.resolve(reference)
+
+
 def local(context: Context) -> AllocationPort:
     """Folders on this computer."""
     from .local import LocalProvider
@@ -82,3 +98,16 @@ def runpod(context: Context) -> AllocationPort:
     found = context.secret("ambient")
     key = find_key() if found == "ambient" else found
     return RunpodProvider(key, context.folder, **context.options)
+
+
+def ssh(context: Context) -> AllocationPort:
+    """Machines the person already owns."""
+    from .ssh import SshProvider
+
+    credential = context.credential
+    if credential and credential.partition(":")[0] in ("env", "keychain", "command"):
+        # The value is the private key itself, as `coordinator up` carries it.
+        identity = context.folder / "identity"
+        write_atomic(identity, context.secret("").strip().encode() + b"\n", mode=0o600)
+        credential = f"file:{identity}"
+    return SshProvider(credential, context.folder, **context.options)
