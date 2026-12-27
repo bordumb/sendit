@@ -169,38 +169,61 @@ class Compiler:
                     for index in (*range(len(partitions)), None)
                     for job in made.get((name, index), [])
                 ]
-                jobs = self._stage_jobs(stage, self._whole_study(selection), parents, selection)
-                made[(stage.name, None)] = jobs
-                order.extend(jobs)
-                continue
-            seen_by_id: dict[str, Job] = {}
-            seen_keys: set[str] = set()
-            varying = self._varying_stage_params(stage, partitions) if stage.params else ()
-            for index, partition in enumerate(partitions):
-                parents = [
-                    job for name in stage.parent_stages for job in made.get((name, index), [])
-                ]
-                jobs = self._stage_jobs(
-                    stage, partition, parents, selection, varying_params=varying
+                stage_jobs = self._stage_jobs(
+                    stage, self._whole_study(selection), parents, selection
                 )
-                resolved: list[Job] = []
-                for job in jobs:
-                    if existing := seen_by_id.get(job.id):
-                        resolved.append(existing)
-                    else:
-                        if job.key in seen_keys:
-                            job = job.model_copy(update={"key": f"{job.key[:111]}-{job.id[:8]}"})
-                        seen_by_id[job.id] = job
-                        seen_keys.add(job.key)
-                        resolved.append(job)
-                        order.append(job)
-                made[(stage.name, index)] = resolved
+                made[(stage.name, None)] = stage_jobs
+                order.extend(stage_jobs)
+            else:
+                self._expand_partitioned_stage(stage, partitions, made, selection, order)
         if self._doc.evaluator is not None and self._scoring_data(selection.mode) is not None:
             evaluated = self._doc.evaluated_stage or ""
             for index, partition in enumerate(partitions):
                 for source in made.get((evaluated, index), []):
                     order.append(self._score_job(source, partition, selection.mode))
         return order
+
+    def _expand_partitioned_stage(
+        self,
+        stage: Stage,
+        partitions: Sequence[_Partition],
+        made: dict[tuple[str, int | None], list[Job]],
+        selection: Selection,
+        order: list[Job],
+    ) -> None:
+        """Expand one partitioned stage across all partitions, deduplicating shared jobs."""
+        seen_by_id: dict[str, Job] = {}
+        seen_keys: set[str] = set()
+        varying = self._varying_stage_params(stage, partitions) if stage.params else ()
+        for index, partition in enumerate(partitions):
+            parents = [job for name in stage.parent_stages for job in made.get((name, index), [])]
+            stage_jobs = self._stage_jobs(
+                stage, partition, parents, selection, varying_params=varying
+            )
+            made[(stage.name, index)] = self._dedupe_stage_jobs(
+                stage_jobs, seen_by_id, seen_keys, order
+            )
+
+    @staticmethod
+    def _dedupe_stage_jobs(
+        jobs: Sequence[Job],
+        seen_by_id: dict[str, Job],
+        seen_keys: set[str],
+        order: list[Job],
+    ) -> list[Job]:
+        """Deduplicate stage jobs by ID and disambiguate colliding keys."""
+        resolved: list[Job] = []
+        for job in jobs:
+            if existing := seen_by_id.get(job.id):
+                resolved.append(existing)
+                continue
+            if job.key in seen_keys:
+                job = job.model_copy(update={"key": f"{job.key[:111]}-{job.id[:8]}"})
+            seen_by_id[job.id] = job
+            seen_keys.add(job.key)
+            resolved.append(job)
+            order.append(job)
+        return resolved
 
     def _ordered_stages(self, selection: Selection) -> list[Stage]:
         wanted = selection.stages
@@ -231,6 +254,24 @@ class Compiler:
     def _whole_study(self, selection: Selection) -> _Partition:
         return _Partition(seed=0, axes={}, params=self._base_params(selection.mode), arm=None)
 
+    @staticmethod
+    def _build_partition(
+        seed: int,
+        arm: str | None,
+        arm_params: Mapping[str, Any],
+        base: Mapping[str, Any],
+        axis_names: Sequence[str],
+        values: tuple[Any, ...],
+    ) -> _Partition:
+        """Build one concrete seed, arm and matrix-axis partition."""
+        axes = dict(zip(axis_names, values, strict=True))
+        params = {**base, **arm_params}
+        params.update({k: v for k, v in axes.items() if k in base or k in arm_params})
+        label = arm if arm is not None else axes.get("arm")
+        if arm is not None:
+            axes = {"arm": arm, **axes}
+        return _Partition(seed, axes, params, None if label is None else str(label))
+
     def _partitions(self, selection: Selection) -> list[_Partition]:
         doc = self._doc
         seeds = selection.seeds
@@ -246,20 +287,13 @@ class Compiler:
                 if selection.arms is None or arm.name in selection.arms
             ]
         names = list(doc.matrix.axes)
-        found: list[_Partition] = []
-        for seed in seeds:
-            for arm, arm_params in arms:
-                for values in itertools.product(*(doc.matrix.axes[name] for name in names)):
-                    axes = dict(zip(names, values, strict=True))
-                    params = {**base, **arm_params}
-                    params.update({k: v for k, v in axes.items() if k in base or k in arm_params})
-                    label = arm if arm is not None else axes.get("arm")
-                    if arm is not None:
-                        axes = {"arm": arm, **axes}
-                    found.append(
-                        _Partition(seed, axes, params, None if label is None else str(label))
-                    )
-        return found
+        axis_combos = list(itertools.product(*(doc.matrix.axes[name] for name in names)))
+        return [
+            self._build_partition(seed, arm, arm_params, base, names, values)
+            for seed in seeds
+            for arm, arm_params in arms
+            for values in axis_combos
+        ]
 
     @staticmethod
     def _varying_stage_params(stage: Stage, partitions: Sequence[_Partition]) -> tuple[str, ...]:
@@ -271,6 +305,40 @@ class Compiler:
                 varying.append(name)
         return tuple(varying)
 
+    @staticmethod
+    def _parent_links(stage: Stage, parents: Iterable[Job]) -> tuple[ParentRef, ...]:
+        """Link parent jobs to the stage outputs they supply."""
+        wanted: dict[str, list[str]] = {}
+        for source, output in stage.input_refs:
+            wanted.setdefault(source, []).append(output)
+        return tuple(
+            ParentRef(
+                job_id=job.id,
+                key=job.key,
+                task=job.task,
+                outputs=tuple(sorted(wanted.get(job.stage, []))),
+            )
+            for job in parents
+        )
+
+    @staticmethod
+    def _stage_scope_bindings(
+        stage: Stage,
+        partition: _Partition,
+        varying_params: tuple[str, ...],
+    ) -> tuple[str, dict[str, Any], dict[str, Any], str | None]:
+        """Resolve key prefix, axes, params and arm for a stage's scope."""
+        if stage.scope == "study":
+            return "study", dict(partition.axes), dict(partition.params), partition.arm
+        if stage.params:
+            job_params = {k: partition.params[k] for k in stage.params if k in partition.params}
+            parts = [
+                f"seed-{partition.seed}",
+                *(f"{k}-{job_params[k]}" for k in varying_params if k in job_params),
+            ]
+            return "-".join(parts), {}, job_params, None
+        return partition.prefix, dict(partition.axes), dict(partition.params), partition.arm
+
     def _stage_jobs(
         self,
         stage: Stage,
@@ -280,43 +348,16 @@ class Compiler:
         *,
         varying_params: tuple[str, ...] = (),
     ) -> list[Job]:
-        wanted: dict[str, list[str]] = {}
-        for source, output in stage.input_refs:
-            wanted.setdefault(source, []).append(output)
-        links = tuple(
-            ParentRef(
-                job_id=job.id,
-                key=job.key,
-                task=job.task,
-                outputs=tuple(sorted(wanted.get(job.stage, []))),
-            )
-            for job in parents
-        )
+        links = self._parent_links(stage, parents)
         data = [self._data(name, DataPart.WHOLE, name, selection.mode) for name in stage.datasets]
         scoring = self._scoring_data(selection.mode)
         if stage.name == self._doc.evaluated_stage and scoring is not None:
             dataset = self._doc.dataset(scoring)
             part = DataPart.INPUTS if dataset.split else DataPart.WHOLE
             data.append(self._data(scoring, part, EVAL_ALIAS, selection.mode))
-        if stage.scope == "study":
-            where = "study"
-            job_axes: dict[str, Any] = dict(partition.axes)
-            job_params: dict[str, Any] = dict(partition.params)
-            job_arm: str | None = partition.arm
-        elif stage.params:
-            job_params = {k: partition.params[k] for k in stage.params if k in partition.params}
-            job_axes = {}
-            job_arm = None
-            parts = [
-                f"seed-{partition.seed}",
-                *(f"{k}-{job_params[k]}" for k in varying_params if k in job_params),
-            ]
-            where = "-".join(parts)
-        else:
-            where = partition.prefix
-            job_axes = dict(partition.axes)
-            job_params = dict(partition.params)
-            job_arm = partition.arm
+        where, job_axes, job_params, job_arm = self._stage_scope_bindings(
+            stage, partition, varying_params
+        )
         return [
             Job.create(
                 key=f"{where}-{task}",
