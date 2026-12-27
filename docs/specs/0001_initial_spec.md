@@ -1,6 +1,6 @@
 # 0001 · `sendit`: launching AI experiments from one laptop to a GPU cluster
 
-- **Status:** Revision 3 (2026-12-27). Built except Fly.io, and tested on one computer against pretend cloud services. §15 lists what has not met a real one
+- **Status:** Revision 3 (2026-12-27). Built, and tested on one computer against pretend cloud services. §15 lists what has not met a real one
 - **Scope:** Launching, running, resuming, recording and tearing down experiments
 - **Next spec:** [0002](0002_scientific_rigor.md) covers scientific rigor: frozen plans, sealed data, tuning budgets, statistics and audits. This spec records the facts 0002 needs (§12)
 - **Languages:** Python for the SDK, CLI and coordinator. Rust for the small program that runs on each machine
@@ -196,13 +196,11 @@ The coordinator travels as one package archive with the agents inside, so a host
 3. Outgoing HTTPS and SSH
 4. A way in: HTTPS, or an SSH tunnel with no public port
 
-A host adapter has three functions and no scheduling logic. `ssh` and `local` work today, and `fly` is next. Kubernetes, AWS and others can be added as plugins without changing `sendit`, and all of them run the same host test suite.
+A host adapter has three functions and no scheduling logic. We ship `fly`, `ssh` and `local`. Kubernetes, AWS and others can be added as plugins without changing `sendit`, and all of them run the same host test suite.
 
 The `ssh` host restarts a crashed coordinator, but not after the machine itself reboots. Run `sendit coordinator up` again then.
 
 #### The Fly.io host
-
-**Not finished.** This section is the design. Until it is built and tested, use the `ssh` host.
 
 Fly.io can do all four, but some of its defaults work against us, so the adapter sets these itself:
 
@@ -402,6 +400,23 @@ max_hourly_usd_per_gpu = 1.39
 ```
 
 ```toml
+# targets/fly-cpu.toml
+backend = "fly"
+region = "iad"
+nodes = 4
+retries = 1
+
+[node]
+size = "performance-16x"
+
+[lease]
+length = "3h"
+renew = false
+max_budget_usd = 15.00
+max_hourly_usd_per_node = 0.7334
+```
+
+```toml
 # targets/aws-train.toml
 backend = "aws"
 region = "us-east-1"
@@ -437,6 +452,7 @@ security_groups = ["sg-0123456789abcdef0"]
 | `local` | Nothing | This computer |
 | `ssh` | Your SSH agent | A list of machines you own |
 | `runpod` | API v2 key | No spot pods, because v2 has none |
+| `fly` | API token | CPU jobs only, because Fly.io has no GPUs any more. Needs `app`, a name for jobs only, and the `fly` program where the coordinator runs |
 | `aws` | Signed EC2 calls, no AWS SDK | Needs `security_groups` or `ssh_from`. `sendit` never opens SSH to the world by itself. Machine images are used and container images refused. No fast networking between machines (EFA) |
 | `slurm` | `sbatch` on this computer, or over SSH with `login` | One Slurm job per machine. Needs a shared home folder. The time limit is the hard stop |
 | `kubernetes` | Your `kubectl` | One Job per machine, without access to the cluster's own API. The context is fixed when the run starts |
@@ -741,7 +757,7 @@ Spec 0002 defines how `sendit` keeps experiments scientifically honest. That onl
 | 5 | The rigor features in 0002 | `test_rigor.py`, `test_labels.py`, `test_anchors.py` |
 | 6 | Search, W&B, MLflow and file export, MCP server | `test_search.py`, `test_connect.py` |
 | 7 | Native AWS, Slurm and Kubernetes | `test_clouds.py` |
-| 8 | Fly.io, as a coordinator host and for CPU jobs | Not yet |
+| 8 | Fly.io, as a coordinator host and for CPU jobs | `test_fly.py` |
 
 ### 13.1 What changes in the code we already have
 
