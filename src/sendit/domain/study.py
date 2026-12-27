@@ -1,0 +1,422 @@
+"""The study file: what an experiment computes, independent of where it runs."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from enum import StrEnum
+from graphlib import CycleError, TopologicalSorter
+from typing import Any, Literal, Self
+
+from pydantic import Field, model_validator
+
+from .primitives import (
+    CallableRef,
+    Command,
+    DomainModel,
+    EnvVarName,
+    FiniteFloat,
+    JsonValue,
+    Name,
+    NonNegativeFloat,
+    ParamName,
+    PositiveFloat,
+    RelativePath,
+    Scalar,
+    Seconds,
+    Sha256,
+    tuples,
+)
+
+
+class Mode(StrEnum):
+    """How strict a run is."""
+
+    PRACTICE = "practice"
+    EXPLORE = "explore"
+    CONFIRM = "confirm"
+
+
+def _unique(values: tuple[Any, ...], what: str) -> None:
+    if len(set(values)) != len(values):
+        raise ValueError(f"duplicate {what}")
+
+
+class StudyHeader(DomainModel):
+    """Name and Python hooks of a study."""
+
+    name: Name
+    description: str = ""
+    entrypoint: CallableRef
+    summarizer: CallableRef | None = None
+    pin_hardware: bool = False
+    fixed: bool = False
+
+
+class Environment(DomainModel):
+    """Software an experiment runs in."""
+
+    python: str = "3.12"
+    lock: RelativePath | None = None
+    image: str | None = None
+    env: dict[EnvVarName, str] = Field(default_factory=dict)
+
+
+class CodeSpec(DomainModel):
+    """Source files shipped to workers."""
+
+    root: str = "."
+    include: tuple[RelativePath, ...] = Field(min_length=1)
+    allow_data: tuple[RelativePath, ...] = ()
+
+
+class Practice(DomainModel):
+    """Small settings used to check that the code runs."""
+
+    seeds: tuple[int, ...] = ()
+    params: dict[ParamName, JsonValue] = Field(default_factory=dict)
+
+
+class Matrix(DomainModel):
+    """Seeds and axes that expand into separate jobs."""
+
+    seeds: tuple[int, ...] = Field(default=(0,), min_length=1)
+    axes: dict[ParamName, tuple[Scalar, ...]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _distinct(self) -> Self:
+        _unique(self.seeds, "seed in matrix.seeds")
+        for name, values in self.axes.items():
+            if not values:
+                raise ValueError(f"axis {name!r} has no values")
+            _unique(tuple((type(v).__name__, v) for v in values), f"value in axis {name!r}")
+        return self
+
+
+class Dataset(DomainModel):
+    """A data file pinned by hash, or a sealed test set."""
+
+    name: Name
+    path: str | None = None
+    sha256: Sha256 | None = None
+    sealed: bool = False
+    inputs: str | None = None
+    labels: str | None = None
+    public: bool = False
+
+    @model_validator(mode="after")
+    def _check_shape(self) -> Self:
+        split = self.inputs is not None or self.labels is not None
+        if split and (self.path is not None or None in (self.inputs, self.labels)):
+            raise ValueError(f"dataset {self.name!r}: give either path, or both inputs and labels")
+        if not split and self.path is None:
+            raise ValueError(f"dataset {self.name!r} needs a path")
+        if not self.sealed and not split and self.sha256 is None:
+            raise ValueError(f"dataset {self.name!r} needs a sha256")
+        return self
+
+    @property
+    def split(self) -> bool:
+        """Whether inputs and labels are separate files."""
+        return self.inputs is not None
+
+
+class Resources(DomainModel):
+    """What one job needs. Amounts are per machine."""
+
+    gpus: int = Field(default=0, ge=0, le=64)
+    vram_gb: PositiveFloat | None = None
+    cpus: int = Field(default=1, ge=1)
+    memory_gb: PositiveFloat | None = None
+    nodes: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def _shareable(self) -> Self:
+        if self.vram_gb is not None and self.gpus != 1:
+            raise ValueError("vram_gb shares one GPU, so it needs gpus = 1")
+        if self.nodes > 1 and self.vram_gb is not None:
+            raise ValueError("a job on several machines cannot share a GPU")
+        return self
+
+
+class OutputSpec(DomainModel):
+    """A named file or folder a job must produce."""
+
+    name: Name
+    path: RelativePath
+
+
+class Launcher(StrEnum):
+    """How a job's processes start."""
+
+    NONE = "none"
+    TORCHRUN = "torchrun"
+    JAX = "jax"
+
+
+class Stage(DomainModel):
+    """One step of a study, run once per partition or once per study."""
+
+    name: Name
+    tasks: tuple[Name, ...] = ()
+    needs: tuple[Name, ...] = ()
+    inputs: tuple[str, ...] = ()
+    outputs: tuple[OutputSpec, ...] = ()
+    datasets: tuple[Name, ...] = ()
+    resources: Resources = Resources()
+    timeout: Seconds = 3600
+    checkpoint_every: Seconds | None = None
+    launcher: Launcher = Field(default=Launcher.NONE, strict=False)
+    scope: Literal["partition", "study"] = "partition"
+    include: tuple[RelativePath, ...] = ()
+
+    @model_validator(mode="after")
+    def _check_names(self) -> Self:
+        _unique(self.task_names, f"task in stage {self.name!r}")
+        _unique(tuple(o.name for o in self.outputs), f"output in stage {self.name!r}")
+        for ref in self.inputs:
+            if ref.count(".") != 1:
+                raise ValueError(f"input {ref!r} must look like 'stage.output'")
+        if self.resources.nodes > 1 and self.launcher is Launcher.NONE:
+            raise ValueError(f"stage {self.name!r} uses several machines, so it needs a launcher")
+        return self
+
+    @property
+    def task_names(self) -> tuple[str, ...]:
+        """Tasks in this stage, defaulting to the stage's own name."""
+        return self.tasks or (self.name,)
+
+    @property
+    def input_refs(self) -> tuple[tuple[str, str], ...]:
+        """Pairs of `(stage, output)` delivered as files."""
+        return tuple((ref.split(".")[0], ref.split(".")[1]) for ref in self.inputs)
+
+    @property
+    def parent_stages(self) -> tuple[str, ...]:
+        """Every stage that must finish first, without repeats."""
+        return tuple(dict.fromkeys((*self.needs, *(stage for stage, _ in self.input_refs))))
+
+
+class Preflight(DomainModel):
+    """A quick self-test run on each machine before any job."""
+
+    command: Command
+    timeout: Seconds = 180
+
+
+class SecretNames(DomainModel):
+    """Secrets delivered by name. Values never appear in a study file."""
+
+    names: tuple[EnvVarName, ...] = ()
+
+
+class Reference(DomainModel):
+    """A published result that a baseline should reproduce."""
+
+    value: FiniteFloat
+    tolerance: NonNegativeFloat
+    source: str
+
+
+class Arm(DomainModel):
+    """One method in a comparison."""
+
+    name: Name
+    params: dict[ParamName, JsonValue] = Field(default_factory=dict)
+    reference: Reference | None = None
+    published_settings: bool = False
+
+
+class Claim(DomainModel):
+    """A question a confirm run answers."""
+
+    name: Name
+    question: str = Field(min_length=1)
+    metric: str = Field(min_length=1)
+    better: Literal["higher", "lower"]
+    treatment: Name
+    baselines: tuple[Name, ...] = Field(min_length=1)
+    unit: Literal["seed", "item"] = "seed"
+    min_effect: PositiveFloat
+    test: str = "sign-flip"
+
+    @model_validator(mode="after")
+    def _distinct_arms(self) -> Self:
+        _unique((self.treatment, *self.baselines), f"arm in claim {self.name!r}")
+        return self
+
+
+class Tuning(DomainModel):
+    """How every arm is tuned, with equal effort."""
+
+    trials_per_arm: int = Field(ge=1)
+    space: dict[ParamName, tuple[Scalar, ...]] = Field(min_length=1)
+    metric: str | None = None
+    better: Literal["higher", "lower"] | None = None
+    select: str = "best mean validation score"
+    method: Literal["random", "grid"] = "random"
+    seeds: tuple[int, ...] = (0,)
+
+
+class Confirm(DomainModel):
+    """Size and failure rule of the confirm run."""
+
+    seeds: int = Field(ge=2, le=1000)
+    failure_value: FiniteFloat | None = None
+    repeat_jobs: int = Field(default=0, ge=0)
+    seed_list: tuple[int, ...] = ()
+
+    @model_validator(mode="after")
+    def _seed_list_matches(self) -> Self:
+        if self.seed_list and len(set(self.seed_list)) != self.seeds:
+            raise ValueError("confirm.seed_list must hold exactly confirm.seeds distinct seeds")
+        return self
+
+
+class Fairness(DomainModel):
+    """What is supposed to differ between arms."""
+
+    varies: tuple[ParamName, ...] = ()
+    explanations: dict[str, str] = Field(default_factory=dict)
+
+
+class Evaluator(DomainModel):
+    """The one scoring function every arm shares."""
+
+    entrypoint: CallableRef
+    stage: Name | None = None
+    output: Name = "predictions"
+    validate_on: Name | None = None
+    test_on: Name | None = None
+    include: tuple[RelativePath, ...] = ()
+    timeout: Seconds = 1800
+
+
+class AuditSpec(DomainModel):
+    """An independent recomputation of the main metric."""
+
+    entrypoint: CallableRef
+    python: str | None = None
+    forbidden_modules: tuple[str, ...] = ("jax", "torch")
+    workers: int = Field(default=4, ge=1, le=256)
+    timeout: Seconds = 1800
+    tolerance: NonNegativeFloat = 1e-9
+
+
+class Controls(DomainModel):
+    """Extra facts needed by the automatic code checks."""
+
+    chance: FiniteFloat | None = None
+    chance_tolerance: NonNegativeFloat = 0.05
+    known_good: Name | None = None
+    trivial: Name | None = None
+    seeds: int = Field(default=6, ge=2)
+
+
+class AnchorSpec(DomainModel):
+    """An outside service that timestamps the frozen plan."""
+
+    kind: str
+    options: dict[str, str] = Field(default_factory=dict)
+
+
+class StudyDocument(DomainModel):
+    """A complete, cross-checked study file."""
+
+    study: StudyHeader
+    environment: Environment = Environment()
+    code: CodeSpec | None = None
+    params: dict[ParamName, JsonValue] = Field(default_factory=dict)
+    practice: Practice = Practice()
+    matrix: Matrix = Matrix()
+    datasets: tuple[Dataset, ...] = ()
+    stages: tuple[Stage, ...] = Field(min_length=1)
+    preflight: Preflight | None = None
+    secrets: SecretNames = SecretNames()
+    arms: tuple[Arm, ...] = ()
+    claims: tuple[Claim, ...] = ()
+    tuning: Tuning | None = None
+    confirm: Confirm | None = None
+    fairness: Fairness = Fairness()
+    evaluator: Evaluator | None = None
+    audit: AuditSpec | None = None
+    controls: Controls = Controls()
+    anchor: AnchorSpec | None = None
+
+    @classmethod
+    def parse(cls, raw: Mapping[str, Any]) -> StudyDocument:
+        """Parse plain TOML or JSON data."""
+        return cls.model_validate(tuples(raw))
+
+    def stage(self, name: str) -> Stage:
+        """Return a stage by name."""
+        return next(stage for stage in self.stages if stage.name == name)
+
+    def dataset(self, name: str) -> Dataset:
+        """Return a dataset by name."""
+        return next(data for data in self.datasets if data.name == name)
+
+    @property
+    def evaluated_stage(self) -> str | None:
+        """Stage whose predictions the evaluator scores."""
+        if self.evaluator is None:
+            return None
+        if self.evaluator.stage is not None:
+            return self.evaluator.stage
+        producers = [
+            stage.name
+            for stage in self.stages
+            if any(out.name == self.evaluator.output for out in stage.outputs)
+        ]
+        return producers[0] if len(producers) == 1 else None
+
+    @model_validator(mode="after")
+    def _check_graph(self) -> Self:
+        stages = {stage.name: stage for stage in self.stages}
+        _unique(tuple(stage.name for stage in self.stages), "stage name")
+        _unique(tuple(task for s in self.stages for task in s.task_names), "task name")
+        _unique(tuple(data.name for data in self.datasets), "dataset name")
+        known_data = {data.name for data in self.datasets}
+        for stage in self.stages:
+            for parent in stage.parent_stages:
+                if parent not in stages:
+                    raise ValueError(f"stage {stage.name!r} needs unknown stage {parent!r}")
+                if stages[parent].scope == "study" and stage.scope == "partition":
+                    raise ValueError(f"stage {stage.name!r} cannot follow study-wide {parent!r}")
+            for parent, output in stage.input_refs:
+                if output not in {item.name for item in stages[parent].outputs}:
+                    raise ValueError(f"stage {parent!r} has no output {output!r}")
+            if missing := set(stage.datasets) - known_data:
+                raise ValueError(f"stage {stage.name!r} lists unknown data {sorted(missing)}")
+            if stage.include and self.code is None:
+                raise ValueError(f"stage {stage.name!r} narrows code, but [code] is missing")
+        try:
+            TopologicalSorter({s.name: s.parent_stages for s in self.stages}).prepare()
+        except CycleError as exc:
+            raise ValueError("stages form a cycle") from exc
+        return self
+
+    @model_validator(mode="after")
+    def _check_rigor(self) -> Self:
+        arms = {arm.name for arm in self.arms}
+        _unique(tuple(arm.name for arm in self.arms), "arm name")
+        _unique(tuple(claim.name for claim in self.claims), "claim name")
+        if self.arms and "arm" in self.matrix.axes:
+            raise ValueError("use either [[arms]] or an axis called 'arm', not both")
+        known = arms or {str(value) for value in self.matrix.axes.get("arm", ())}
+        for claim in self.claims:
+            if missing := {claim.treatment, *claim.baselines} - known:
+                raise ValueError(f"claim {claim.name!r} names unknown arms {sorted(missing)}")
+        if self.tuning is not None and not known:
+            raise ValueError("[tuning] needs [[arms]]")
+        if self.evaluator is not None:
+            if self.evaluated_stage is None:
+                raise ValueError("set evaluator.stage to the stage that writes predictions")
+            for name in (self.evaluator.validate_on, self.evaluator.test_on):
+                if name is not None and name not in {data.name for data in self.datasets}:
+                    raise ValueError(f"evaluator uses unknown dataset {name!r}")
+            produced = {out.name for out in self.stage(self.evaluated_stage).outputs}
+            if self.evaluator.output not in produced:
+                raise ValueError(
+                    f"stage {self.evaluated_stage!r} must output {self.evaluator.output!r}"
+                )
+        return self

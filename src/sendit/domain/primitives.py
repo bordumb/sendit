@@ -1,77 +1,90 @@
-"""Pure, validated domain primitives making invalid identifiers and budgets unconstructable."""
+"""Validated primitives and canonical hashing shared by every domain model."""
 
 from __future__ import annotations
 
 import hashlib
 import math
+import re
+import struct
 from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
-from typing import Annotated, Any, Self
+from typing import Annotated, Any
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+
+type Scalar = str | int | float | bool
+type JsonValue = None | bool | int | float | str | list[Any] | tuple[Any, ...] | dict[str, Any]
 
 
-def _validate_finite_non_negative(value: float) -> float:
-    if not math.isfinite(value) or value < 0.0:
-        raise ValueError("expected a finite non-negative number")
+def _finite(value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError("expected a finite number")
     return value
 
 
-def _validate_finite_positive(value: float) -> float:
-    if not math.isfinite(value) or value <= 0.0:
-        raise ValueError("expected a finite positive number")
-    return value
-
-
-def _validate_remote_posix_path(value: str) -> str:
-    if not value.startswith("/") or any(ch.isspace() for ch in value):
-        raise ValueError("remote path must be an absolute POSIX path without whitespace")
+def _relative_path(value: str) -> str:
+    if not value or value.startswith("/") or "\\" in value:
+        raise ValueError("path must be relative and use forward slashes")
     parsed = PurePosixPath(value)
     if ".." in parsed.parts:
-        raise ValueError("remote path must not contain parent traversal segments")
-    normalized = str(parsed)
-    if normalized == "/":
-        raise ValueError("remote path must not target filesystem root")
-    return normalized
-
-
-def _validate_safe_relative_path(value: str) -> str:
-    if not value or value.startswith("/") or "\\" in value:
-        raise ValueError("relative path must be non-empty, relative, and POSIX-formatted")
-    parsed = PurePosixPath(value)
-    if ".." in parsed.parts or parsed.parts == (".",):
-        raise ValueError("relative path must stay strictly within its root directory")
+        raise ValueError("path must stay inside its root directory")
     return str(parsed)
 
 
-def _validate_command_vector(value: tuple[str, ...]) -> tuple[str, ...]:
-    if not value or any(not part or not part.strip() for part in value):
-        raise ValueError("command vector must contain at least one non-empty argument")
+def _command(value: tuple[str, ...]) -> tuple[str, ...]:
+    if not value or any(not part.strip() for part in value):
+        raise ValueError("command must contain at least one non-empty argument")
     return value
 
 
-type JobKey = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,119}$")]
-type FormatTag = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$")]
+def _callable_ref(value: str) -> str:
+    module, sep, name = value.partition(":")
+    if not (sep and module and name):
+        raise ValueError(f"{value!r} must look like 'package.module:function'")
+    return value
+
+
+_DURATION = re.compile(r"^(\d+(?:\.\d+)?)(s|m|h|d)$")
+_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_duration(value: object) -> object:
+    """Turn text such as `40m` into whole seconds, leaving integers unchanged."""
+    if not isinstance(value, str):
+        return value
+    match = _DURATION.match(value.strip())
+    if match is None:
+        raise ValueError(f"{value!r} is not a duration such as '90s', '40m', '3h' or '2d'")
+    return max(1, round(float(match[1]) * _UNITS[match[2]]))
+
+
+def format_duration(seconds: float) -> str:
+    """Render seconds as short text such as `2h 40m`."""
+    total = round(seconds)
+    if total < 60:
+        return f"{total}s"
+    hours, rest = divmod(total, 3600)
+    minutes = rest // 60
+    return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
+
+
+type Name = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,119}$")]
+type ParamName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,119}$")]
 type Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-type Label = Annotated[str, Field(min_length=1, max_length=256)]
 type EnvVarName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
-type InstanceId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
-type HostAddress = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$")]
-type SshUser = Annotated[str, Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")]
-type FleetPrefix = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,23}$")]
-type SafeToken = Annotated[str, Field(pattern=r"^[^-\s]\S*$")]
-type PositiveSeconds = Annotated[int, Field(ge=1, le=604800)]
-type NonNegativeRetries = Annotated[int, Field(ge=0, le=10)]
-type PortNumber = Annotated[int, Field(ge=1, le=65535)]
-type NonNegativeUsd = Annotated[float, AfterValidator(_validate_finite_non_negative)]
-type PositiveUsdRate = Annotated[float, AfterValidator(_validate_finite_positive)]
-type RemotePosixPath = Annotated[str, AfterValidator(_validate_remote_posix_path)]
-type RelativePosixPath = Annotated[str, AfterValidator(_validate_safe_relative_path)]
-type CommandVector = Annotated[tuple[str, ...], AfterValidator(_validate_command_vector)]
+type PluginName = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
+type NodeName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+type Seconds = Annotated[int, BeforeValidator(parse_duration), Field(ge=1)]
+type FiniteFloat = Annotated[float, AfterValidator(_finite)]
+type PositiveFloat = Annotated[float, AfterValidator(_finite), Field(gt=0)]
+type NonNegativeFloat = Annotated[float, AfterValidator(_finite), Field(ge=0)]
+type RelativePath = Annotated[str, AfterValidator(_relative_path)]
+type Command = Annotated[tuple[str, ...], AfterValidator(_command)]
+type CallableRef = Annotated[str, AfterValidator(_callable_ref)]
 
 
 class DomainModel(BaseModel):
-    """Base immutable value record enforcing strict parsing and forbidding unknown fields."""
+    """Immutable value that parses strictly and rejects unknown fields."""
 
     model_config = ConfigDict(
         frozen=True,
@@ -82,100 +95,64 @@ class DomainModel(BaseModel):
     )
 
 
-class EnvBinding(DomainModel):
-    """Single validated POSIX environment variable assignment."""
-
-    name: EnvVarName
-    value: str
+def _frame(tag: bytes, payload: bytes) -> bytes:
+    return tag + struct.pack(">Q", len(payload)) + payload
 
 
-class EnvMap(DomainModel):
-    """Ordered, duplicate-free collection of environment variable bindings."""
+def canonical_bytes(value: object) -> bytes:
+    """Encode nested plain data so that different values never share an encoding.
 
-    bindings: tuple[EnvBinding, ...] = ()
+    Every element carries a type tag and a length, which rules out the ambiguity of
+    joining fields with separators.
 
-    @model_validator(mode="after")
-    def _reject_duplicate_names(self) -> Self:
-        names = [binding.name for binding in self.bindings]
-        if len(set(names)) != len(names):
-            raise ValueError("duplicate environment variable name in bindings")
-        return self
-
-    @classmethod
-    def from_pairs(cls, pairs: Mapping[str, str] | Sequence[tuple[str, str]]) -> EnvMap:
-        """Parse an environment map from a mapping or key-value sequence.
-
-        Args:
-            pairs: Mapping or sequence of `(name, value)` environment pairs.
-
-        Returns:
-            A validated `EnvMap` with unique variable names.
-        """
-        if isinstance(pairs, Mapping):
-            return cls(bindings=tuple(EnvBinding(name=k, value=v) for k, v in pairs.items()))
-        return cls(bindings=tuple(EnvBinding(name=k, value=v) for k, v in pairs))
-
-    def merge(self, override: EnvMap) -> EnvMap:
-        """Merge two environment maps, letting `override` replace matching keys.
-
-        Args:
-            override: Higher-precedence bindings to layer over current bindings.
-
-        Returns:
-            A new `EnvMap` preserving order with overrides applied.
-        """
-        merged: dict[str, str] = {b.name: b.value for b in self.bindings}
-        for binding in override.bindings:
-            merged[binding.name] = binding.value
-        return EnvMap.from_pairs(merged)
-
-    def as_dict(self) -> dict[str, str]:
-        """Convert bindings to a standard Python string dictionary.
-
-        Returns:
-            Dictionary mapping environment variable names to values.
-        """
-        return {b.name: b.value for b in self.bindings}
-
-    def as_assignments(self) -> tuple[str, ...]:
-        """Format bindings as `KEY=VALUE` strings suitable for `env` execution.
-
-        Returns:
-            Tuple of `KEY=VALUE` strings in binding order.
-        """
-        return tuple(f"{b.name}={b.value}" for b in self.bindings)
-
-
-def compute_sha256(data: bytes) -> Sha256:
-    """Compute a canonical lowercase SHA-256 hex digest over raw bytes.
-
-    Args:
-        data: Raw byte buffer to hash.
-
-    Returns:
-        Validated 64-character lowercase hexadecimal SHA-256 digest.
+    Raises:
+        TypeError: If `value` holds something other than plain data.
     """
+    match value:
+        case None:
+            return _frame(b"n", b"")
+        case bool():
+            return _frame(b"b", b"1" if value else b"0")
+        case int():
+            return _frame(b"i", str(value).encode())
+        case float():
+            return _frame(b"f", struct.pack(">d", _finite(value)))
+        case str():
+            return _frame(b"s", value.encode())
+        case bytes():
+            return _frame(b"x", value)
+        case Mapping():
+            items = sorted(value.items(), key=lambda item: str(item[0]))
+            body = b"".join(canonical_bytes(str(k)) + canonical_bytes(v) for k, v in items)
+            return _frame(b"m", body)
+        case Sequence():
+            return _frame(b"l", b"".join(canonical_bytes(item) for item in value))
+    raise TypeError(f"cannot hash {type(value).__name__} canonically")
+
+
+def canonical_digest(value: object) -> str:
+    """Return the SHA-256 of a value's canonical encoding."""
+    return hashlib.sha256(canonical_bytes(value)).hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Return the SHA-256 of raw bytes."""
     return hashlib.sha256(data).hexdigest()
 
 
-def normalize_toml_collections(raw: dict[str, Any]) -> dict[str, Any]:
-    """Recursively convert TOML lists into tuples for strict immutable model parsing.
+def tuples(value: Any) -> Any:
+    """Convert lists to tuples recursively so strict frozen models accept TOML and JSON."""
+    if isinstance(value, list | tuple):
+        return tuple(tuples(item) for item in value)
+    if isinstance(value, Mapping):
+        return {key: tuples(item) for key, item in value.items()}
+    return value
 
-    Args:
-        raw: Parsed TOML dictionary containing lists and nested dicts.
 
-    Returns:
-        New dictionary with lists converted to tuples for strict Pydantic parsing.
-    """
-
-    def _convert(value: Any) -> Any:
-        if isinstance(value, list):
-            return tuple(_convert(item) for item in value)
-        if isinstance(value, dict):
-            return {k: _convert(v) for k, v in value.items()}
-        return value
-
-    converted = _convert(raw)
-    if not isinstance(converted, dict):
-        raise ValueError("expected a top-level mapping")
-    return converted
+def plain(value: Any) -> Any:
+    """Convert tuples to lists recursively, giving ordinary JSON data."""
+    if isinstance(value, list | tuple):
+        return [plain(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(key): plain(item) for key, item in value.items()}
+    return value
