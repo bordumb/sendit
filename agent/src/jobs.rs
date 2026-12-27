@@ -1,0 +1,925 @@
+//! Running one attempt: fetch files, start Python, watch it, save what it made.
+
+use crate::agent::Agent;
+use crate::blobs::hex;
+use crate::clock;
+use crate::machine;
+use crate::seal;
+use crate::wire::{BlobSource, EnvironmentSetup, JobOrder, Preparation};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const SHIM: &str = include_str!("../shim/sendit_shim.py");
+const POLL: Duration = Duration::from_millis(50);
+const LOG_EVENT_LIMIT: usize = 16 << 20;
+const KEPT_ENV: [&str; 14] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TZ",
+    "LD_LIBRARY_PATH",
+    "CUDA_HOME",
+    "NVIDIA_VISIBLE_DEVICES",
+    "NVIDIA_DRIVER_CAPABILITIES",
+    "SSL_CERT_FILE",
+];
+
+/// Why an attempt ended without a result.
+pub struct Problem {
+    pub kind: &'static str,
+    pub message: String,
+    pub traceback: String,
+}
+
+impl Problem {
+    fn new(kind: &'static str, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into(), traceback: String::new() }
+    }
+}
+
+fn machine_problem(what: &str) -> impl Fn(io::Error) -> Problem + '_ {
+    move |error| Problem::new("node_fault", format!("{what}: {error}"))
+}
+
+#[derive(Clone)]
+pub struct Stop {
+    pub reason: String,
+    pub grace: f64,
+    pub checkpoint: bool,
+}
+
+/// The parts of a running attempt that other threads may touch.
+#[derive(Default)]
+pub struct Handle {
+    pub pid: AtomicI32,
+    stop: Mutex<Option<Stop>>,
+    over_memory: Mutex<Option<String>>,
+    peak_gpu_mib: Mutex<f64>,
+    ranks: Mutex<Vec<UnixStream>>,
+    vram_limit_mib: Option<f64>,
+}
+
+impl Handle {
+    pub fn new(vram_limit_mib: Option<f64>) -> Self {
+        Self { vram_limit_mib, ..Self::default() }
+    }
+
+    pub fn stop(&self, stop: Stop) {
+        let mut slot = self.stop.lock().unwrap();
+        // A second, shorter deadline replaces the first. A longer one does not.
+        if slot.as_ref().is_none_or(|old| stop.grace < old.grace) {
+            *slot = Some(stop);
+        }
+    }
+
+    pub fn ask_for_checkpoint(&self) {
+        for rank in self.ranks.lock().unwrap().iter_mut() {
+            let _ = rank.write_all(b"{\"type\":\"checkpoint_due\"}\n");
+        }
+    }
+
+    pub fn note_gpu_use(&self, mib: f64) {
+        let mut peak = self.peak_gpu_mib.lock().unwrap();
+        *peak = peak.max(mib);
+        if let Some(limit) = self.vram_limit_mib.filter(|limit| mib > limit * 1.02) {
+            self.over_memory.lock().unwrap().get_or_insert(format!(
+                "used {:.1} GB of GPU memory after asking for {:.1} GB",
+                mib / 1024.0,
+                limit / 1024.0
+            ));
+        }
+    }
+}
+
+enum Said {
+    Hello,
+    Metric(Value),
+    CheckpointAt(f64),
+    Result(Value),
+    Error(Problem),
+}
+
+struct Work {
+    folder: PathBuf,
+    scratch: PathBuf,
+    code: Option<PathBuf>,
+    datasets: Map<String, Value>,
+    inputs: Map<String, Value>,
+    resume: Option<PathBuf>,
+    python: Vec<String>,
+    opened: Vec<PathBuf>,
+}
+
+/// Run an attempt from start to finish and record exactly one ending.
+pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
+    let job = (order.job_id.as_str(), order.attempt);
+    let began = clock::steady();
+    let log_path = agent.dir.join("logs").join(format!("{}-{}.log", order.job_id, order.attempt));
+    let outcome = prepare(agent, order).and_then(|work| {
+        let result = supervise(agent, order, handle, &work, &log_path);
+        for path in &work.opened {
+            let _ = fs::remove_file(path);
+        }
+        result
+    });
+    let log = agent.blobs.store_path(&log_path).ok();
+    let usage = json!({
+        "seconds": clock::steady() - began,
+        "peak_gpu_gb": *handle.peak_gpu_mib.lock().unwrap() / 1024.0,
+        "gpus": order.gpus.len(),
+    });
+    match outcome {
+        Ok((result, outputs)) => {
+            if let Some(log) = &log {
+                let _ = agent.blobs.publish(log, job, &|| agent.expired());
+            }
+            agent.events.emit(
+                "finished",
+                Some(job),
+                json!({ "record": result, "outputs": outputs, "usage": usage, "log": log }),
+            );
+        }
+        Err(problem) => {
+            agent.events.emit(
+                "failed",
+                Some(job),
+                json!({
+                    "kind": problem.kind,
+                    "message": agent.hide_secrets(&problem.message),
+                    "traceback": agent.hide_secrets(&problem.traceback),
+                    "usage": usage,
+                    "log": log,
+                }),
+            );
+        }
+    }
+}
+
+fn prepare(agent: &Agent, order: &JobOrder) -> Result<Work, Problem> {
+    let missing: Vec<&str> =
+        order.secret_names.iter().filter(|n| !agent.has_secret(n)).map(String::as_str).collect();
+    if !missing.is_empty() {
+        let text = format!("these secrets have no value: {}", missing.join(", "));
+        return Err(Problem::new("preflight", text));
+    }
+    let transfer = |error: io::Error| Problem::new("transfer", error.to_string());
+    let local = machine_problem("could not prepare the job folder");
+    let name = format!("{}-{}", &order.job_id[..16], order.attempt);
+    let folder = agent.dir.join("work").join(name);
+    let _ = fs::remove_dir_all(&folder);
+    let scratch = folder.join("scratch");
+    fs::create_dir_all(&scratch).map_err(&local)?;
+    fs::create_dir_all(agent.dir.join("logs")).map_err(&local)?;
+    let code = order.code.as_ref().map(|blob| agent.unpack(blob)).transpose().map_err(transfer)?;
+    let python = agent.python(order.setup.as_ref(), &order.python)?;
+    let mut work = Work {
+        folder: folder.clone(),
+        scratch,
+        code,
+        datasets: Map::new(),
+        inputs: Map::new(),
+        resume: None,
+        python,
+        opened: Vec::new(),
+    };
+    for data in &order.datasets {
+        agent.blobs.ensure(&data.blob).map_err(transfer)?;
+        let target = folder.join("data").join(&data.alias).join(safe_name(&data.filename));
+        if let Some(key) = &data.key {
+            fs::create_dir_all(target.parent().unwrap_or(&folder)).map_err(&local)?;
+            let sealed = agent.blobs.open(&data.blob.sha256).map_err(transfer)?;
+            work.opened.push(target.clone());
+            seal::decrypt(key, sealed, &target)
+                .map_err(|e| Problem::new("transfer", e.to_string()))?;
+            let (found, _) = crate::blobs::hash_file(&target).map_err(&local)?;
+            if found != data.plain_sha256 {
+                return Err(Problem::new("transfer", "sealed data does not match its hash"));
+            }
+            agent.events.emit(
+                "data_opened",
+                Some((&order.job_id, order.attempt)),
+                json!({ "alias": data.alias, "sha256": data.plain_sha256 }),
+            );
+        } else {
+            agent.blobs.place_at(&data.blob, &target).map_err(&local)?;
+        }
+        work.datasets.insert(data.alias.clone(), json!(target));
+    }
+    for input in &order.inputs {
+        agent.blobs.ensure(&input.blob).map_err(transfer)?;
+        let target = folder
+            .join("inputs")
+            .join(&input.task)
+            .join(&input.output)
+            .join(safe_name(&input.filename));
+        agent.blobs.place_at(&input.blob, &target).map_err(&local)?;
+        let files = work.inputs.entry(input.task.clone()).or_insert_with(|| json!({}));
+        files[&input.output] = json!(target);
+    }
+    if let Some(resume) = &order.resume {
+        agent.blobs.ensure(&resume.blob).map_err(transfer)?;
+        let target = folder.join("resume").join("checkpoint");
+        agent.blobs.place_at(&resume.blob, &target).map_err(&local)?;
+        work.resume = Some(target);
+    }
+    Ok(work)
+}
+
+fn safe_name(name: &str) -> String {
+    let base = Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    base.to_owned()
+}
+
+fn command_for(agent: &Agent, order: &JobOrder, work: &Work, shim: &Path) -> Command {
+    let mut words: Vec<String> = Vec::new();
+    if order.deny_network {
+        if cfg!(target_os = "macos") {
+            let rules = "(version 1)(allow default)(deny network*)\
+                         (allow network* (remote unix-socket))(allow network* (local unix-socket))";
+            words.extend(["/usr/bin/sandbox-exec".into(), "-p".into(), rules.into()]);
+        } else {
+            words.extend(["unshare", "--net", "--map-root-user"].map(String::from));
+        }
+    }
+    words.extend(work.python.iter().cloned());
+    if order.launcher == "torchrun" {
+        let ranks = &order.ranks;
+        words.extend(["-m".into(), "torch.distributed.run".into(), "--max-restarts=0".into()]);
+        words.push(format!("--nnodes={}", ranks.nodes));
+        words.push(format!("--nproc-per-node={}", ranks.processes_per_node));
+        words.push(format!("--node-rank={}", ranks.node_rank));
+        words.push(format!("--master-addr={}", ranks.address));
+        words.push(format!("--master-port={}", ranks.port));
+    }
+    words.push(shim.to_string_lossy().into_owned());
+    let mut command = Command::new(&words[0]);
+    command.args(&words[1..]).env_clear().current_dir(&work.scratch);
+    for name in KEPT_ENV {
+        if let Ok(value) = std::env::var(name) {
+            command.env(name, value);
+        }
+    }
+    command.env("PYTHONUNBUFFERED", "1").env("PYTHONDONTWRITEBYTECODE", "1");
+    command.env("PYTHONHASHSEED", "0");
+    if let Some(code) = &work.code {
+        command.env("PYTHONPATH", code);
+    }
+    let gpus: Vec<String> = order.gpus.iter().map(u32::to_string).collect();
+    command.env("CUDA_VISIBLE_DEVICES", gpus.join(","));
+    if let Some(fraction) = order.memory_fraction {
+        command.env("XLA_PYTHON_CLIENT_MEM_FRACTION", format!("{fraction:.4}"));
+    }
+    if order.launcher == "jax" {
+        let ranks = &order.ranks;
+        command.env("JAX_COORDINATOR_ADDRESS", format!("{}:{}", ranks.address, ranks.port));
+        command.env("JAX_NUM_PROCESSES", ranks.nodes.to_string());
+        command.env("JAX_PROCESS_ID", ranks.node_rank.to_string());
+    }
+    command.envs(&order.env);
+    command.envs(agent.secrets(&order.secret_names));
+    command
+}
+
+fn context(order: &JobOrder, work: &Work) -> Value {
+    json!({
+        "type": "order",
+        "entrypoint": order.entrypoint,
+        "stage": order.stage,
+        "task": order.task,
+        "seed": order.seed,
+        "seeds": order.seeds,
+        "axes": order.axes,
+        "params": order.params,
+        "arm": order.arm,
+        "mode": order.mode,
+        "records": order.records,
+        "datasets": work.datasets,
+        "inputs": work.inputs,
+        "code_dir": work.code,
+        "scratch_dir": work.scratch,
+        "resume_from": work.resume,
+        "resume_step": order.resume.as_ref().map_or(0, |r| r.step),
+        "launcher": order.launcher,
+        "ranks": {
+            "node_rank": order.ranks.node_rank,
+            "nodes": order.ranks.nodes,
+            "processes_per_node": order.ranks.processes_per_node,
+            "address": order.ranks.address,
+            "port": order.ranks.port,
+        },
+    })
+}
+
+/// Text waiting to be sent as log events.
+#[derive(Default)]
+struct LogBuffer {
+    text: String,
+    sent: usize,
+}
+
+struct Watcher<'a> {
+    agent: &'a Arc<Agent>,
+    order: &'a JobOrder,
+    logs: Arc<Mutex<LogBuffer>>,
+    metrics: Vec<Value>,
+    flushed: f64,
+}
+
+impl Watcher<'_> {
+    fn flush(&mut self, force: bool) {
+        let now = clock::steady();
+        if !force && now - self.flushed < 0.5 {
+            return;
+        }
+        self.flushed = now;
+        let job = Some((self.order.job_id.as_str(), self.order.attempt));
+        let text = {
+            let mut logs = self.logs.lock().unwrap();
+            let text = std::mem::take(&mut logs.text);
+            let before = logs.sent;
+            logs.sent += text.len();
+            if before > LOG_EVENT_LIMIT {
+                String::new()
+            } else if logs.sent > LOG_EVENT_LIMIT {
+                text + "\n[live log stopped here. The full log is saved when the job ends]\n"
+            } else {
+                text
+            }
+        };
+        if !text.is_empty() {
+            self.agent.events.emit("log", job, json!({ "text": self.agent.hide_secrets(&text) }));
+        }
+        if !self.metrics.is_empty() {
+            let points = std::mem::take(&mut self.metrics);
+            self.agent.events.emit("metrics", job, json!({ "points": points }));
+        }
+    }
+}
+
+type Outcome = Result<(Value, BTreeMap<String, BlobSource>), Problem>;
+
+fn supervise(
+    agent: &Arc<Agent>,
+    order: &JobOrder,
+    handle: &Arc<Handle>,
+    work: &Work,
+    log_path: &Path,
+) -> Outcome {
+    let job = (order.job_id.as_str(), order.attempt);
+    let local = machine_problem("could not start Python");
+    let shim = work.folder.join("sendit_shim.py");
+    fs::write(&shim, SHIM).map_err(&local)?;
+    let socket = agent.job_socket();
+    let listener = UnixListener::bind(&socket).map_err(&local)?;
+    listener.set_nonblocking(true).map_err(&local)?;
+    let mut command = command_for(agent, order, work, &shim);
+    command.env("SENDIT_SOCKET", &socket);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // SAFETY: setsid is async-signal-safe and touches no memory.
+    unsafe {
+        command.pre_exec(
+            || {
+                if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            },
+        )
+    };
+    let spawned = command.spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = fs::remove_file(&socket);
+            return Err(machine_problem(&format!("could not start {:?}", command.get_program()))(
+                error,
+            ));
+        }
+    };
+    let pid = child.id() as i32;
+    handle.pid.store(pid, Ordering::SeqCst);
+    agent.events.emit("started", Some(job), json!({ "pid": pid }));
+
+    let logs = Arc::new(Mutex::new(LogBuffer::default()));
+    let file = OpenOptions::new().create(true).append(true).open(log_path).map_err(&local)?;
+    let file = Arc::new(Mutex::new(file));
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(follow(agent.clone(), stdout, logs.clone(), file.clone()));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(follow(agent.clone(), stderr, logs.clone(), file));
+    }
+
+    let (tell, hear) = channel::<Said>();
+    let (upload, uploads) = channel::<(i64, BlobSource)>();
+    let finishing = Arc::new(AtomicBool::new(false));
+    let uploader = {
+        let (agent, id, attempt) = (agent.clone(), order.job_id.clone(), order.attempt);
+        let finishing = finishing.clone();
+        std::thread::spawn(move || send_checkpoints(&agent, (&id, attempt), &uploads, &finishing))
+    };
+    let mut watcher = Watcher { agent, order, logs, metrics: Vec::new(), flushed: clock::steady() };
+    let ended = watch(&mut watcher, handle, &listener, work, pid, &tell, &hear, upload);
+    kill_all(pid);
+    let _ = fs::remove_file(&socket);
+    handle.ranks.lock().unwrap().clear();
+    for reader in readers {
+        let _ = reader.join();
+    }
+    watcher.flush(true);
+    // A finished job no longer needs its checkpoints. A failed one resumes from them.
+    finishing.store(ended.is_ok(), Ordering::SeqCst);
+    drop(tell);
+    let _ = uploader.join();
+    let result = ended?;
+    save_outputs(agent, order, work, result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watch(
+    watcher: &mut Watcher,
+    handle: &Arc<Handle>,
+    listener: &UnixListener,
+    work: &Work,
+    pid: i32,
+    tell: &Sender<Said>,
+    hear: &Receiver<Said>,
+    upload: Sender<(i64, BlobSource)>,
+) -> Result<Value, Problem> {
+    let order = watcher.order;
+    let began = clock::steady();
+    let context = context(order, work);
+    let mut checkpoint_at = began;
+    let mut greeted = false;
+    let mut result = None;
+    let mut problem: Option<Problem> = None;
+    let mut stopping: Option<(f64, f64, Stop)> = None;
+    loop {
+        if let Ok((stream, _)) = listener.accept() {
+            let reader = serve_rank(watcher.agent, stream, &context, handle, tell, &upload);
+            if let Err(error) = reader {
+                problem.get_or_insert(machine_problem("could not talk to Python")(error));
+            }
+        }
+        while let Ok(said) = hear.try_recv() {
+            match said {
+                Said::Hello => greeted = true,
+                Said::Metric(point) => watcher.metrics.push(point),
+                Said::CheckpointAt(at) => checkpoint_at = at,
+                Said::Result(value) => result = Some(value),
+                Said::Error(error) => {
+                    // The first error explains the rest.
+                    problem.get_or_insert(error);
+                }
+            }
+        }
+        watcher.flush(false);
+        if let Some(text) = handle.over_memory.lock().unwrap().take() {
+            return Err(Problem::new("gpu_memory", text));
+        }
+        if let Some(status) = exit_status(pid) {
+            // Give the socket reader a moment to pass on the last message.
+            let patience = clock::steady() + 2.0;
+            while result.is_none() && problem.is_none() && clock::steady() < patience {
+                match hear.recv_timeout(POLL) {
+                    Ok(Said::Result(value)) => result = Some(value),
+                    Ok(Said::Error(error)) => problem = Some(error),
+                    Ok(Said::Metric(point)) => watcher.metrics.push(point),
+                    Ok(Said::Hello) => greeted = true,
+                    Ok(Said::CheckpointAt(_)) => {}
+                    Err(_) if order.ranks.node_rank > 0 && status == Exit::Code(0) => break,
+                    Err(_) => {}
+                }
+            }
+            if let Some((_, _, stop)) = stopping {
+                return Err(stopped(&stop));
+            }
+            return ending(order, status, greeted, result, problem);
+        }
+        let now = clock::steady();
+        if stopping.is_none()
+            && let Some(stop) = handle.stop.lock().unwrap().clone()
+        {
+            if stop.checkpoint {
+                handle.ask_for_checkpoint();
+            }
+            stopping = Some((now, now + stop.grace, stop));
+        }
+        if let Some((asked, deadline, stop)) = &stopping {
+            let saved = stop.checkpoint && checkpoint_at > *asked;
+            if saved || now >= *deadline || !stop.checkpoint {
+                end_politely(pid, stop.grace.min(5.0));
+                return Err(stopped(stop));
+            }
+        } else if now - began > order.timeout as f64 {
+            end_politely(pid, 5.0);
+            return Err(Problem::new("timeout", format!("ran past its {}s limit", order.timeout)));
+        } else if let Some(every) = order.checkpoint_every
+            && now - checkpoint_at >= every as f64
+        {
+            handle.ask_for_checkpoint();
+            checkpoint_at = now;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn stopped(stop: &Stop) -> Problem {
+    let kind = match stop.reason.as_str() {
+        "budget" => "budget",
+        "node_lost" => "node_lost",
+        _ => "cancelled",
+    };
+    Problem::new(kind, format!("stopped: {}", stop.reason))
+}
+
+fn ending(
+    order: &JobOrder,
+    status: Exit,
+    greeted: bool,
+    result: Option<Value>,
+    problem: Option<Problem>,
+) -> Result<Value, Problem> {
+    if let Some(problem) = problem {
+        return Err(problem);
+    }
+    match (status, result) {
+        (Exit::Code(0), Some(result)) => Ok(result),
+        (Exit::Code(0), None) if order.ranks.node_rank > 0 => Ok(Value::Null),
+        (_, _) if !greeted => Err(Problem::new(
+            "node_fault",
+            format!("Python stopped before the experiment started ({status:?})"),
+        )),
+        (Exit::Signal(9), _) => Err(Problem::new(
+            "user_error",
+            "killed by the system, usually for using too much memory",
+        )),
+        (Exit::Signal(n), _) => Err(Problem::new("user_error", format!("crashed with signal {n}"))),
+        (Exit::Code(n), _) => {
+            Err(Problem::new("user_error", format!("exited with code {n} and no result")))
+        }
+    }
+}
+
+fn serve_rank(
+    agent: &Arc<Agent>,
+    mut stream: UnixStream,
+    context: &Value,
+    handle: &Arc<Handle>,
+    tell: &Sender<Said>,
+    upload: &Sender<(i64, BlobSource)>,
+) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    writeln!(stream, "{context}")?;
+    handle.ranks.lock().unwrap().push(stream.try_clone()?);
+    let (agent, tell, upload) = (agent.clone(), tell.clone(), upload.clone());
+    std::thread::spawn(move || {
+        let Ok(input) = stream.try_clone() else { return };
+        for line in BufReader::new(input).lines() {
+            let Ok(message) = line
+                .map_err(|_| ())
+                .and_then(|l| serde_json::from_str::<Value>(&l).map_err(|_| ()))
+            else {
+                return;
+            };
+            let text = |name: &str| message[name].as_str().unwrap_or("").to_owned();
+            let said = match message["type"].as_str().unwrap_or("") {
+                "hello" => Said::Hello,
+                "metric" => Said::Metric(json!({
+                    "step": message["step"],
+                    "values": message["values"],
+                    "time": clock::wall(),
+                })),
+                "checkpoint" => {
+                    let step = message["step"].as_i64().unwrap_or(0);
+                    let saved = agent.blobs.store_path(Path::new(&text("path")));
+                    let answer = match &saved {
+                        Ok(_) => json!({ "type": "checkpoint_saved" }),
+                        Err(e) => json!({ "type": "checkpoint_saved", "error": e.to_string() }),
+                    };
+                    let _ = writeln!(stream, "{answer}");
+                    let Ok(blob) = saved else { continue };
+                    let _ = upload.send((step, blob));
+                    Said::CheckpointAt(clock::steady())
+                }
+                "result" => Said::Result(message["result"].clone()),
+                "error" => Said::Error(Problem {
+                    kind: match message["kind"].as_str().unwrap_or("") {
+                        "gpu_memory" => "gpu_memory",
+                        "node_fault" => "node_fault",
+                        "invalid_output" => "invalid_output",
+                        _ => "user_error",
+                    },
+                    message: text("message"),
+                    traceback: text("traceback"),
+                }),
+                _ => continue,
+            };
+            if tell.send(said).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Upload checkpoints in order, skipping any that a newer one already replaces.
+fn send_checkpoints(
+    agent: &Agent,
+    job: (&str, u32),
+    uploads: &Receiver<(i64, BlobSource)>,
+    finishing: &AtomicBool,
+) {
+    let mut previous: HashSet<String> = HashSet::new();
+    while let Ok(mut next) = uploads.recv() {
+        while let Ok(newer) = uploads.try_recv() {
+            next = newer;
+        }
+        let (step, blob) = next;
+        let give_up = || agent.expired() || finishing.load(Ordering::SeqCst);
+        if agent.blobs.publish(&blob, job, &give_up).is_err() {
+            continue;
+        }
+        agent.events.emit("checkpoint", Some(job), json!({ "step": step, "blob": blob }));
+        let mut current: HashSet<String> = HashSet::from([blob.sha256.clone()]);
+        if blob.kind == "tree" {
+            let files = agent.blobs.tree_files(&blob.sha256).unwrap_or_default();
+            current.extend(files.into_iter().map(|file| file.1));
+        }
+        agent.blobs.forget(previous.difference(&current));
+        previous = current;
+    }
+}
+
+fn save_outputs(agent: &Agent, order: &JobOrder, work: &Work, result: Value) -> Outcome {
+    let job = (order.job_id.as_str(), order.attempt);
+    let mut outputs = BTreeMap::new();
+    if order.ranks.node_rank > 0 {
+        return Ok((Value::Null, outputs));
+    }
+    for wanted in &order.outputs {
+        let path = work.scratch.join(&wanted.path);
+        if !path.exists() {
+            let text =
+                format!("the job did not write its output {:?} at {}", wanted.name, wanted.path);
+            return Err(Problem::new("invalid_output", text));
+        }
+        let blob =
+            agent.blobs.store_path(&path).map_err(machine_problem("could not save outputs"))?;
+        outputs.insert(wanted.name.clone(), blob);
+    }
+    let bytes = serde_json::to_vec(&result).unwrap_or_default();
+    let (sha256, size) = agent
+        .blobs
+        .store(&bytes[..], None)
+        .map_err(machine_problem("could not save the result"))?;
+    let record =
+        BlobSource { sha256, size, kind: "file".into(), link: None, file_links: BTreeMap::new() };
+    for blob in outputs.values().chain([&record]) {
+        agent
+            .blobs
+            .publish(blob, job, &|| agent.expired())
+            .map_err(|error| Problem::new("transfer", error.to_string()))?;
+    }
+    Ok((json!(record), outputs))
+}
+
+fn follow(
+    agent: Arc<Agent>,
+    stream: impl Read + Send + 'static,
+    logs: Arc<Mutex<LogBuffer>>,
+    file: Arc<Mutex<File>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        while reader.by_ref().take(1 << 16).read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+            let text = agent.hide_secrets(&String::from_utf8_lossy(&line));
+            let _ = file.lock().unwrap().write_all(text.as_bytes());
+            logs.lock().unwrap().text.push_str(&text);
+            line.clear();
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Exit {
+    Code(i32),
+    Signal(i32),
+}
+
+fn exit_status(pid: i32) -> Option<Exit> {
+    let mut status = 0;
+    // SAFETY: `status` is writable and `pid` is a child nobody else waits for.
+    let found = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    if found == 0 {
+        None
+    } else if libc::WIFSIGNALED(status) {
+        Some(Exit::Signal(libc::WTERMSIG(status)))
+    } else {
+        Some(Exit::Code(libc::WEXITSTATUS(status)))
+    }
+}
+
+fn signal_all(pid: i32, signal: i32) {
+    let parents = machine::parents();
+    let family: Vec<i32> = parents
+        .keys()
+        .copied()
+        .filter(|&p| p != pid && machine::descends_from(p, pid, &parents))
+        .collect();
+    // SAFETY: kill has no memory effects. The child leads its own group.
+    unsafe {
+        libc::kill(-pid, signal);
+        for member in family {
+            libc::kill(member, signal);
+        }
+    }
+}
+
+/// Ask a job to end, then force it. The caller has already waited for a checkpoint.
+fn end_politely(pid: i32, patience: f64) {
+    signal_all(pid, libc::SIGTERM);
+    let deadline = clock::steady() + patience;
+    while clock::steady() < deadline {
+        if exit_status(pid).is_some() {
+            break;
+        }
+        std::thread::sleep(POLL);
+    }
+    kill_all(pid);
+}
+
+pub fn kill_all(pid: i32) {
+    signal_all(pid, libc::SIGKILL);
+    for _ in 0..100 {
+        if exit_status(pid).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Run a command with a time limit and return its combined output.
+pub fn run_command(mut command: Command, timeout: u64) -> Result<(bool, String), Problem> {
+    let mut out = tempfile_like()?;
+    let copy = out.try_clone().map_err(machine_problem("could not capture output"))?;
+    let other = out.try_clone().map_err(machine_problem("could not capture output"))?;
+    command.stdin(Stdio::null()).stdout(copy).stderr(other);
+    // SAFETY: setsid is async-signal-safe and touches no memory.
+    unsafe {
+        command.pre_exec(
+            || {
+                if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            },
+        )
+    };
+    let child = command.spawn().map_err(|error| {
+        Problem::new("node_fault", format!("could not start {:?}: {error}", command.get_program()))
+    })?;
+    let pid = child.id() as i32;
+    let deadline = clock::steady() + timeout as f64;
+    let status = loop {
+        if let Some(status) = exit_status(pid) {
+            break Some(status);
+        }
+        if clock::steady() > deadline {
+            kill_all(pid);
+            break None;
+        }
+        std::thread::sleep(POLL);
+    };
+    use std::io::Seek;
+    let mut text = Vec::new();
+    let _ = out.rewind();
+    let _ = out.read_to_end(&mut text);
+    let mut text = String::from_utf8_lossy(&text).into_owned();
+    if status.is_none() {
+        text.push_str(&format!("\n[stopped after {timeout}s]"));
+    }
+    Ok((status == Some(Exit::Code(0)), text))
+}
+
+fn tempfile_like() -> Result<File, Problem> {
+    let path = std::env::temp_dir().join(format!("sendit-{}", seal::random_key()));
+    let file = OpenOptions::new().read(true).append(true).create_new(true).open(&path);
+    let _ = fs::remove_file(&path);
+    file.map_err(machine_problem("could not capture output"))
+}
+
+impl Agent {
+    /// Unpack a code bundle once and reuse the folder.
+    pub fn unpack(&self, blob: &BlobSource) -> io::Result<PathBuf> {
+        self.blobs.ensure(blob)?;
+        let target = self.dir.join("code").join(&blob.sha256);
+        let _one_at_a_time = self.building.lock().unwrap();
+        if target.is_dir() {
+            return Ok(target);
+        }
+        let partial = self.dir.join("code").join(format!(".{}", blob.sha256));
+        let _ = fs::remove_dir_all(&partial);
+        fs::create_dir_all(&partial)?;
+        let stream = flate2::read::GzDecoder::new(self.blobs.open(&blob.sha256)?);
+        tar::Archive::new(stream).unpack(&partial)?;
+        fs::rename(&partial, &target)?;
+        Ok(target)
+    }
+
+    /// Build the Python environment once, then return the interpreter to use.
+    pub fn python(
+        &self,
+        setup: Option<&EnvironmentSetup>,
+        fallback: &[String],
+    ) -> Result<Vec<String>, Problem> {
+        let Some(setup) = setup else { return Ok(fallback.to_vec()) };
+        let folder = self.dir.join("env").join(&setup.key);
+        let _one_at_a_time = self.setting_up.lock().unwrap();
+        let ready = folder.join(".ready");
+        if !ready.exists() {
+            let _ = fs::remove_dir_all(&folder);
+            let local = machine_problem("could not build the environment");
+            fs::create_dir_all(&folder).map_err(&local)?;
+            let source = self
+                .unpack(&setup.archive)
+                .map_err(|error| Problem::new("transfer", error.to_string()))?;
+            for entry in fs::read_dir(source).map_err(&local)?.flatten() {
+                fs::copy(entry.path(), folder.join(entry.file_name())).map_err(&local)?;
+            }
+            let mut command = Command::new(&setup.command[0]);
+            command.args(&setup.command[1..]).current_dir(&folder);
+            let (ok, text) = run_command(command, 3600)?;
+            if !ok {
+                return Err(Problem {
+                    kind: "preflight",
+                    message: "the Python environment could not be built".into(),
+                    traceback: tail(&text),
+                });
+            }
+            fs::write(&ready, "").map_err(&local)?;
+        }
+        Ok(vec![folder.join(&setup.python).to_string_lossy().into_owned()])
+    }
+
+    /// Run the self-test that a machine must pass before it gets work.
+    pub fn check(&self, plan: &Preparation) -> Result<String, Problem> {
+        let code = plan
+            .code
+            .as_ref()
+            .map(|blob| self.unpack(blob))
+            .transpose()
+            .map_err(|error| Problem::new("transfer", error.to_string()))?;
+        let python = self.python(plan.setup.as_ref(), &plan.python)?;
+        let mut words = plan.command.clone();
+        if words.first().is_some_and(|w| w == "python" || w == "python3") && !python.is_empty() {
+            words.splice(0..1, python);
+        }
+        if words.is_empty() {
+            return Ok(String::new());
+        }
+        let mut command = Command::new(&words[0]);
+        command.args(&words[1..]).env_clear();
+        for name in KEPT_ENV {
+            if let Ok(value) = std::env::var(name) {
+                command.env(name, value);
+            }
+        }
+        command.env("PYTHONDONTWRITEBYTECODE", "1").envs(&plan.env);
+        if let Some(code) = &code {
+            command.env("PYTHONPATH", code).current_dir(code);
+        }
+        let (ok, text) = run_command(command, plan.timeout)?;
+        if ok {
+            return Ok(tail(&text));
+        }
+        Err(Problem {
+            kind: "preflight",
+            message: "the self-test failed".into(),
+            traceback: self.hide_secrets(&tail(&text)),
+        })
+    }
+}
+
+fn tail(text: &str) -> String {
+    let start = text.len().saturating_sub(8000);
+    let start = (start..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
+    text[start..].to_owned()
+}
+
+/// A short, stable name for a folder, used for socket paths, which must be short.
+pub fn short_name(path: &Path) -> String {
+    hex(&Sha256::digest(path.as_os_str().as_encoded_bytes()))[..16].to_owned()
+}

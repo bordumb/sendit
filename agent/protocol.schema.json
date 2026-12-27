@@ -1,0 +1,796 @@
+{
+  "$comment": "protocol 1. Written by scripts/write_schema.py",
+  "$defs": {
+    "AgentEvent": {
+      "additionalProperties": false,
+      "description": "One numbered fact from an agent. Numbers never repeat, so replay is safe.",
+      "properties": {
+        "attempt": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attempt"
+        },
+        "data": {
+          "additionalProperties": true,
+          "title": "Data",
+          "type": "object"
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Job Id"
+        },
+        "seq": {
+          "minimum": 1,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "time": {
+          "title": "Time",
+          "type": "number"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "time",
+        "type"
+      ],
+      "title": "AgentEvent",
+      "type": "object"
+    },
+    "AgentHello": {
+      "additionalProperties": false,
+      "description": "The agent's answer when a coordinator connects.",
+      "properties": {
+        "hardware": {
+          "$ref": "#/$defs/Hardware"
+        },
+        "last_seq": {
+          "default": 0,
+          "title": "Last Seq",
+          "type": "integer"
+        },
+        "lease_left": {
+          "default": 0.0,
+          "title": "Lease Left",
+          "type": "number"
+        },
+        "node": {
+          "title": "Node",
+          "type": "string"
+        },
+        "protocol": {
+          "title": "Protocol",
+          "type": "integer"
+        },
+        "running": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RunningJob"
+          },
+          "title": "Running",
+          "type": "array"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "protocol",
+        "version",
+        "node",
+        "hardware"
+      ],
+      "title": "AgentHello",
+      "type": "object"
+    },
+    "BlobKind": {
+      "description": "Whether a stored output is one file or a folder manifest.",
+      "enum": [
+        "file",
+        "tree"
+      ],
+      "title": "BlobKind",
+      "type": "string"
+    },
+    "BlobSource": {
+      "additionalProperties": false,
+      "description": "A file the agent needs, and a link to it where the store supports links.",
+      "properties": {
+        "file_links": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/Sha256"
+          },
+          "title": "File Links",
+          "type": "object"
+        },
+        "kind": {
+          "$ref": "#/$defs/BlobKind",
+          "default": "file"
+        },
+        "link": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Link"
+        },
+        "sha256": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "size": {
+          "minimum": 0,
+          "title": "Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sha256",
+        "size"
+      ],
+      "title": "BlobSource",
+      "type": "object"
+    },
+    "CallableRef": {
+      "type": "string"
+    },
+    "DataFile": {
+      "additionalProperties": false,
+      "description": "A dataset. Sealed ones arrive encrypted, with a key for this job only.",
+      "properties": {
+        "alias": {
+          "$ref": "#/$defs/Name"
+        },
+        "blob": {
+          "$ref": "#/$defs/BlobSource"
+        },
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key"
+        },
+        "plain_sha256": {
+          "$ref": "#/$defs/Sha256"
+        }
+      },
+      "required": [
+        "alias",
+        "filename",
+        "blob",
+        "plain_sha256"
+      ],
+      "title": "DataFile",
+      "type": "object"
+    },
+    "EnvironmentSetup": {
+      "additionalProperties": false,
+      "description": "A step that builds the Python environment once per machine.",
+      "properties": {
+        "archive": {
+          "$ref": "#/$defs/BlobSource"
+        },
+        "command": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Command",
+          "type": "array"
+        },
+        "key": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "python": {
+          "title": "Python",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "archive",
+        "command",
+        "python"
+      ],
+      "title": "EnvironmentSetup",
+      "type": "object"
+    },
+    "GpuInfo": {
+      "additionalProperties": false,
+      "description": "One GPU as the machine reports it.",
+      "properties": {
+        "driver": {
+          "default": "",
+          "title": "Driver",
+          "type": "string"
+        },
+        "index": {
+          "title": "Index",
+          "type": "integer"
+        },
+        "memory_gb": {
+          "title": "Memory Gb",
+          "type": "number"
+        },
+        "model": {
+          "title": "Model",
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "model",
+        "memory_gb"
+      ],
+      "title": "GpuInfo",
+      "type": "object"
+    },
+    "Hardware": {
+      "additionalProperties": false,
+      "description": "What the agent found on its machine.",
+      "properties": {
+        "arch": {
+          "title": "Arch",
+          "type": "string"
+        },
+        "cpus": {
+          "title": "Cpus",
+          "type": "integer"
+        },
+        "gpu_watch": {
+          "default": false,
+          "title": "Gpu Watch",
+          "type": "boolean"
+        },
+        "gpus": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/GpuInfo"
+          },
+          "title": "Gpus",
+          "type": "array"
+        },
+        "memory_gb": {
+          "title": "Memory Gb",
+          "type": "number"
+        },
+        "network_block": {
+          "default": false,
+          "title": "Network Block",
+          "type": "boolean"
+        },
+        "os": {
+          "title": "Os",
+          "type": "string"
+        }
+      },
+      "required": [
+        "os",
+        "arch",
+        "cpus",
+        "memory_gb"
+      ],
+      "title": "Hardware",
+      "type": "object"
+    },
+    "InputFile": {
+      "additionalProperties": false,
+      "description": "An output of a parent job.",
+      "properties": {
+        "blob": {
+          "$ref": "#/$defs/BlobSource"
+        },
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "output": {
+          "$ref": "#/$defs/Name"
+        },
+        "task": {
+          "$ref": "#/$defs/Name"
+        }
+      },
+      "required": [
+        "task",
+        "output",
+        "filename",
+        "blob"
+      ],
+      "title": "InputFile",
+      "type": "object"
+    },
+    "JobOrder": {
+      "additionalProperties": false,
+      "description": "Everything an agent needs to run one attempt.",
+      "properties": {
+        "arm": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Arm"
+        },
+        "attempt": {
+          "minimum": 1,
+          "title": "Attempt",
+          "type": "integer"
+        },
+        "axes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Scalar"
+          },
+          "title": "Axes",
+          "type": "object"
+        },
+        "checkpoint_every": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checkpoint Every"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlobSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "datasets": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/DataFile"
+          },
+          "title": "Datasets",
+          "type": "array"
+        },
+        "deny_network": {
+          "default": false,
+          "title": "Deny Network",
+          "type": "boolean"
+        },
+        "entrypoint": {
+          "$ref": "#/$defs/CallableRef"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Env",
+          "type": "object"
+        },
+        "gpus": {
+          "default": [],
+          "items": {
+            "type": "integer"
+          },
+          "title": "Gpus",
+          "type": "array"
+        },
+        "inputs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/InputFile"
+          },
+          "title": "Inputs",
+          "type": "array"
+        },
+        "job_id": {
+          "$ref": "#/$defs/Sha256"
+        },
+        "key": {
+          "title": "Key",
+          "type": "string"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "launcher": {
+          "$ref": "#/$defs/Launcher",
+          "default": "none"
+        },
+        "memory_fraction": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Memory Fraction"
+        },
+        "mode": {
+          "title": "Mode",
+          "type": "string"
+        },
+        "outputs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/OutputWanted"
+          },
+          "title": "Outputs",
+          "type": "array"
+        },
+        "params": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Params",
+          "type": "object"
+        },
+        "python": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Python",
+          "type": "array"
+        },
+        "ranks": {
+          "$ref": "#/$defs/RankPlan",
+          "default": {
+            "address": "127.0.0.1",
+            "node_rank": 0,
+            "nodes": 1,
+            "port": 29500,
+            "processes_per_node": 1
+          }
+        },
+        "records": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Records",
+          "type": "object"
+        },
+        "resume": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResumePoint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "secret_names": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Secret Names",
+          "type": "array"
+        },
+        "seed": {
+          "title": "Seed",
+          "type": "integer"
+        },
+        "seeds": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Seeds",
+          "type": "object"
+        },
+        "setup": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvironmentSetup"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stage": {
+          "$ref": "#/$defs/Name"
+        },
+        "task": {
+          "$ref": "#/$defs/Name"
+        },
+        "timeout": {
+          "minimum": 1,
+          "title": "Timeout",
+          "type": "integer"
+        },
+        "vram_limit_gb": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Vram Limit Gb"
+        }
+      },
+      "required": [
+        "job_id",
+        "key",
+        "attempt",
+        "kind",
+        "entrypoint",
+        "stage",
+        "task",
+        "seed",
+        "seeds",
+        "mode",
+        "python",
+        "timeout"
+      ],
+      "title": "JobOrder",
+      "type": "object"
+    },
+    "JsonValue": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "items": {},
+          "type": "array"
+        },
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "Launcher": {
+      "description": "How a job's processes start.",
+      "enum": [
+        "none",
+        "torchrun",
+        "jax"
+      ],
+      "title": "Launcher",
+      "type": "string"
+    },
+    "Name": {
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,119}$",
+      "type": "string"
+    },
+    "OutputWanted": {
+      "additionalProperties": false,
+      "description": "A file or folder the job promised to write.",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/Name"
+        },
+        "path": {
+          "$ref": "#/$defs/RelativePath"
+        }
+      },
+      "required": [
+        "name",
+        "path"
+      ],
+      "title": "OutputWanted",
+      "type": "object"
+    },
+    "Preparation": {
+      "additionalProperties": false,
+      "description": "A command run once on a machine before it gets any job.",
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlobSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "command": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Command",
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Env",
+          "type": "object"
+        },
+        "python": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Python",
+          "type": "array"
+        },
+        "setup": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnvironmentSetup"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "timeout": {
+          "title": "Timeout",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "command",
+        "timeout"
+      ],
+      "title": "Preparation",
+      "type": "object"
+    },
+    "RankPlan": {
+      "additionalProperties": false,
+      "description": "This machine's place in a job that spans several.",
+      "properties": {
+        "address": {
+          "default": "127.0.0.1",
+          "title": "Address",
+          "type": "string"
+        },
+        "node_rank": {
+          "default": 0,
+          "title": "Node Rank",
+          "type": "integer"
+        },
+        "nodes": {
+          "default": 1,
+          "title": "Nodes",
+          "type": "integer"
+        },
+        "port": {
+          "default": 29500,
+          "title": "Port",
+          "type": "integer"
+        },
+        "processes_per_node": {
+          "default": 1,
+          "title": "Processes Per Node",
+          "type": "integer"
+        }
+      },
+      "title": "RankPlan",
+      "type": "object"
+    },
+    "RelativePath": {
+      "type": "string"
+    },
+    "ResumePoint": {
+      "additionalProperties": false,
+      "description": "The latest checkpoint of an earlier attempt.",
+      "properties": {
+        "blob": {
+          "$ref": "#/$defs/BlobSource"
+        },
+        "step": {
+          "title": "Step",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "step",
+        "blob"
+      ],
+      "title": "ResumePoint",
+      "type": "object"
+    },
+    "RunningJob": {
+      "additionalProperties": false,
+      "description": "An attempt alive on a machine.",
+      "properties": {
+        "attempt": {
+          "title": "Attempt",
+          "type": "integer"
+        },
+        "job_id": {
+          "$ref": "#/$defs/Sha256"
+        }
+      },
+      "required": [
+        "job_id",
+        "attempt"
+      ],
+      "title": "RunningJob",
+      "type": "object"
+    },
+    "Scalar": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        }
+      ]
+    },
+    "Sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "title": "sendit agent messages"
+}
