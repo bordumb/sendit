@@ -39,6 +39,34 @@ class NodeLoad:
     cpus_used: int = 0
     memory_used: float = 0.0
     gpu_share: Mapping[int, float] = field(default_factory=dict)
+    gpu_jobs: Mapping[int, int] = field(default_factory=dict)
+    gpu_cap: Mapping[int, int] = field(default_factory=dict)
+
+    def _has_seat(self, gpu: int, cap: int) -> bool:
+        """Whether one more job fits under the lowest limit of every job on the GPU."""
+        return self.gpu_jobs.get(gpu, 0) < min(cap, self.gpu_cap.get(gpu, cap))
+
+    def adding(self, need: Resources, gpus: Iterable[int], *, exclusive: bool) -> NodeLoad:
+        """Return the load with one more job on it."""
+        share, cap = self._share(need, exclusive=exclusive), _seats(need, exclusive=exclusive)
+        shares, jobs, caps = dict(self.gpu_share), dict(self.gpu_jobs), dict(self.gpu_cap)
+        for gpu in gpus:
+            shares[gpu] = shares.get(gpu, 0.0) + share
+            jobs[gpu] = jobs.get(gpu, 0) + 1
+            caps[gpu] = min(cap, caps.get(gpu, cap))
+        return replace(
+            self,
+            cpus_used=self.cpus_used + need.cpus,
+            memory_used=self.memory_used + (need.memory_gb or 0.0),
+            gpu_share=shares,
+            gpu_jobs=jobs,
+            gpu_cap=caps,
+        )
+
+    def _share(self, need: Resources, *, exclusive: bool) -> float:
+        if need.vram_gb is None or exclusive or not self.shape.vram_gb:
+            return 1.0
+        return need.vram_gb / self.shape.vram_gb
 
     def try_place(
         self, need: Resources, *, exclusive: bool = False
@@ -50,30 +78,25 @@ class NodeLoad:
         memory = need.memory_gb or 0.0
         if shape.memory_gb is not None and self.memory_used + memory > shape.memory_gb:
             return None
-        share = 1.0
-        if need.vram_gb is not None and not exclusive:
-            if shape.vram_gb is None or need.vram_gb > shape.vram_gb:
-                return None
-            share = need.vram_gb / shape.vram_gb
+        if need.vram_gb is not None and (shape.vram_gb is None or need.vram_gb > shape.vram_gb):
+            return None
+        share, cap = self._share(need, exclusive=exclusive), _seats(need, exclusive=exclusive)
         chosen: list[int] = []
         if need.gpus:
             free = {gpu: 1.0 - self.gpu_share.get(gpu, 0.0) for gpu in range(shape.gpus)}
             roomy = sorted(
-                (gpu for gpu, room in free.items() if room + 1e-9 >= share),
+                (g for g, room in free.items() if room + 1e-9 >= share and self._has_seat(g, cap)),
                 key=lambda gpu: (-free[gpu], gpu),
             )
             if len(roomy) < need.gpus:
                 return None
             chosen = sorted(roomy[: need.gpus])
-        shares = dict(self.gpu_share)
-        for gpu in chosen:
-            shares[gpu] = shares.get(gpu, 0.0) + share
-        return tuple(chosen), replace(
-            self,
-            cpus_used=self.cpus_used + need.cpus,
-            memory_used=self.memory_used + memory,
-            gpu_share=shares,
-        )
+        return tuple(chosen), self.adding(need, chosen, exclusive=exclusive)
+
+
+def _seats(need: Resources, *, exclusive: bool) -> int:
+    """Return how many jobs this one tolerates on its GPU, counting itself."""
+    return 1 if exclusive or need.vram_gb is None else need.max_jobs_per_gpu or 1
 
 
 @dataclass(frozen=True)
@@ -89,22 +112,9 @@ def load_of(name: str, shape: NodeShape, running: Iterable[Running]) -> NodeLoad
     """Work out a machine's load from the jobs on it."""
     load = NodeLoad(shape)
     for job in running:
-        for place in job.assignments:
-            if place.node != name:
-                continue
-            need = job.resources
-            share = 1.0
-            if need.vram_gb is not None and not job.exclusive and shape.vram_gb:
-                share = need.vram_gb / shape.vram_gb
-            shares = dict(load.gpu_share)
-            for gpu in place.gpus:
-                shares[gpu] = shares.get(gpu, 0.0) + share
-            load = replace(
-                load,
-                cpus_used=load.cpus_used + need.cpus,
-                memory_used=load.memory_used + (need.memory_gb or 0.0),
-                gpu_share=shares,
-            )
+        for spot in job.assignments:
+            if spot.node == name:
+                load = load.adding(job.resources, spot.gpus, exclusive=job.exclusive)
     return load
 
 

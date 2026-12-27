@@ -125,6 +125,7 @@ class Resources(DomainModel):
 
     gpus: int = Field(default=0, ge=0, le=64)
     vram_gb: PositiveFloat | None = None
+    max_jobs_per_gpu: int | None = Field(default=None, ge=1, le=64)
     cpus: int = Field(default=1, ge=1)
     memory_gb: PositiveFloat | None = None
     nodes: int = Field(default=1, ge=1)
@@ -135,6 +136,13 @@ class Resources(DomainModel):
             raise ValueError("vram_gb shares one GPU, so it needs gpus = 1")
         if self.nodes > 1 and self.vram_gb is not None:
             raise ValueError("a job on several machines cannot share a GPU")
+        if self.vram_gb is not None and self.max_jobs_per_gpu is None:
+            raise ValueError(
+                "vram_gb lets jobs share a GPU, so say how many may: max_jobs_per_gpu = 3. "
+                "Free memory does not mean free compute. `sendit smoke` measures both"
+            )
+        if self.max_jobs_per_gpu is not None and self.vram_gb is None:
+            raise ValueError("max_jobs_per_gpu needs vram_gb, the memory each job may use")
         return self
 
 

@@ -12,7 +12,7 @@ from sendit.domain.target import Lease, Target
 
 def test_three_ten_gb_jobs_fit_on_a_32_gb_gpu():
     shape = NodeShape(gpus=1, vram_gb=32, cpus=16)
-    need = Resources(gpus=1, vram_gb=10)
+    need = Resources(gpus=1, vram_gb=10, max_jobs_per_gpu=3)
     running = []
     for _ in range(3):
         found = place(need, {"n": load_of("n", shape, running)})
@@ -21,10 +21,54 @@ def test_three_ten_gb_jobs_fit_on_a_32_gb_gpu():
     assert place(need, {"n": load_of("n", shape, running)}) is None
 
 
+def fill(shape, need, limit=50):
+    """Place copies of a job on one machine until no more fit."""
+    running = []
+    while len(running) < limit:
+        found = place(need, {"n": load_of("n", shape, running)})
+        if found is None:
+            break
+        running.append(Running(need, False, found))
+    return running
+
+
+def test_free_memory_does_not_mean_free_compute():
+    # Measured on real A100s: 3 jobs used 11% of the memory and all of the compute.
+    a100s = NodeShape(gpus=6, vram_gb=80, cpus=96)
+    need = Resources(gpus=1, vram_gb=10, max_jobs_per_gpu=3)
+    running = fill(a100s, need)
+    per_gpu = [sum(gpu in r.assignments[0].gpus for r in running) for gpu in range(6)]
+    assert per_gpu == [3] * 6
+
+
+def test_memory_still_limits_when_it_runs_out_first():
+    need = Resources(gpus=1, vram_gb=20, max_jobs_per_gpu=3)
+    assert len(fill(NodeShape(gpus=1, vram_gb=32, cpus=8), need)) == 1
+
+
+def test_the_strictest_job_on_a_gpu_sets_the_limit():
+    shape = NodeShape(gpus=1, vram_gb=80, cpus=16)
+    pair = Resources(gpus=1, vram_gb=10, max_jobs_per_gpu=2)
+    crowd = Resources(gpus=1, vram_gb=10, max_jobs_per_gpu=8)
+    spot = (Assignment(node="n", gpus=(0,), shared=True),)
+    load = load_of("n", shape, [Running(pair, False, spot), Running(crowd, False, spot)])
+    assert place(crowd, {"n": load}) is None
+    load = load_of("n", shape, [Running(crowd, False, spot)] * 2)
+    assert place(pair, {"n": load}) is None
+    assert place(crowd, {"n": load}) is not None
+
+
+def test_sharing_a_gpu_requires_a_limit():
+    with pytest.raises(ValidationError, match="say how many may: max_jobs_per_gpu"):
+        Resources(gpus=1, vram_gb=10)
+
+
 def test_an_exclusive_job_needs_an_empty_gpu():
     shape = NodeShape(gpus=1, vram_gb=32, cpus=16)
-    need = Resources(gpus=1, vram_gb=10)
-    busy = load_of("n", shape, [Running(need, False, (Assignment(node="n", gpus=(0,)),))])
+    need = Resources(gpus=1, vram_gb=10, max_jobs_per_gpu=3)
+    busy = load_of(
+        "n", shape, [Running(need, False, (Assignment(node="n", gpus=(0,), shared=True),))]
+    )
     assert place(need, {"n": busy}, exclusive=True) is None
     assert place(need, {"n": NodeLoad(shape)}, exclusive=True) is not None
 
