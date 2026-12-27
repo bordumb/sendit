@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from .api.client import (
 )
 from .config import Settings
 from .daemon import fingerprint
+from .dotenv import env_fingerprint, load_dotenv, relevant_env
 from .home import Home
 from .secrets import Credentials
 from .storage.local import LocalBlobStore
@@ -70,7 +72,9 @@ def _open(api: ApiClient, *, local: bool) -> Connection:
 
 def _local(settings: Settings, own_token: str | None) -> Connection:
     home = Home.default(settings.project)
+    load_dotenv(settings.project)
     wanted = fingerprint(settings.values)
+    wanted_env = env_fingerprint(settings.values, start=settings.project)
     deadline = time.monotonic() + 40
     process: subprocess.Popen[bytes] | None = None
     while time.monotonic() < deadline:
@@ -78,9 +82,13 @@ def _local(settings: Settings, own_token: str | None) -> Connection:
         if door is not None and home.busy():
             api = ApiClient(dial_url(door["url"]), own_token or door["token"], "the coordinator")
             try:
-                if door["settings"] != wanted and _stop_if_idle(api):
+                stale_settings = door.get("settings") != wanted
+                stale_env = door.get("env") != wanted_env
+                if (stale_settings or stale_env) and _stop_if_idle(api):
                     time.sleep(0.2)
                     continue
+                if stale_env and own_token is None:
+                    _refresh_env(api, relevant_env(settings.values, start=settings.project))
                 return _open(api, local=True)
             except CoordinatorUnreachableError:
                 time.sleep(0.2)
@@ -93,6 +101,14 @@ def _local(settings: Settings, own_token: str | None) -> Connection:
             process = _start(home, settings)
         time.sleep(0.05)
     raise CoordinatorUnreachableError(f"no coordinator started. See {home.log}")
+
+
+def _refresh_env(api: ApiClient, values: dict[str, str]) -> None:
+    """Safely update provider/store env vars on a busy local daemon without touching active runs."""
+    if not values:
+        return
+    with contextlib.suppress(CoordinatorError):
+        api.call("refresh_env", values=values)
 
 
 def _stop_if_idle(api: ApiClient) -> bool:

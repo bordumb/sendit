@@ -51,6 +51,13 @@ class StudyHeader(DomainModel):
     summarizer: CallableRef | None = None
     pin_hardware: bool = False
     fixed: bool = False
+    tags: tuple[Name, ...] = ()
+    follows: str | None = None
+
+    @model_validator(mode="after")
+    def _distinct_tags(self) -> Self:
+        _unique(self.tags, "tag in study.tags")
+        return self
 
 
 class Environment(DomainModel):
@@ -178,12 +185,15 @@ class Stage(DomainModel):
     share_compiled: bool = True
     compile_wait: Seconds = 300
     scope: Literal["partition", "study"] = "partition"
+    params: tuple[ParamName, ...] = ()
     include: tuple[RelativePath, ...] = ()
+    max_non_finite: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _check_names(self) -> Self:
         _unique(self.task_names, f"task in stage {self.name!r}")
         _unique(tuple(o.name for o in self.outputs), f"output in stage {self.name!r}")
+        _unique(self.params, f"param in stage {self.name!r}")
         for ref in self.inputs:
             if ref.count(".") != 1:
                 raise ValueError(f"input {ref!r} must look like 'stage.output'")
@@ -394,6 +404,7 @@ class StudyDocument(DomainModel):
     code: CodeSpec | None = None
     params: dict[ParamName, JsonValue] = Field(default_factory=dict)
     practice: Practice = Practice()
+    smoke: Practice | None = None
     matrix: Matrix = Matrix()
     datasets: tuple[Dataset, ...] = ()
     stages: tuple[Stage, ...] = Field(min_length=1)

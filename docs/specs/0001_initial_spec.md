@@ -598,7 +598,7 @@ The name is written to the ledger **before** the machine is requested. Names loo
 
 | Command | Does |
 |---|---|
-| `new` | Add an experiment to `experiments/`, which shares settings, targets, history and results |
+| `new` | Add the next numbered experiment, such as `00001_slot-vs-lfu`, to `experiments/`, which shares settings, targets, history and results |
 | `init`, `doctor` | Create a study that stands alone. Check tools and credentials without printing secrets |
 | `plan` | Show jobs, reuse, time, cost and protections. Spends nothing |
 | `smoke` | Run the preflight and a tiny job on one real machine |

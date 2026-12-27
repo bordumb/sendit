@@ -27,6 +27,7 @@ from .report import build, make_case, verify
 from .state import JobStatus, blob
 from .submission import EnvironmentBuild, Submission
 from .tuning import tuning_jobs
+from .versions import count_test_touches, study_versions_from_entries
 
 
 def history_of(service: Service, study: str) -> History:
@@ -382,7 +383,8 @@ def _check_results(service: Service, who: Grant, args: dict[str, Any]) -> Any:
 def _audit_result(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     """Return how much of the confirm run was audited, and what failed."""
     del who
-    history = history_of(service, args["study"])
+    entries = list(service.ledger.entries())
+    history = History.read(args["study"], entries)
     state = history.current
     if state is None:
         raise RefusedError("there is no frozen plan to audit")
@@ -390,7 +392,59 @@ def _audit_result(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     found = audit_result(history, state, states)
     if found is None:
         raise RefusedError("no audit was started. Run: sendit audit")
-    return found.view()
+    return {**found.view(), "test_touches": count_test_touches(args["study"], entries)}
+
+
+@operation("versions", Power.READ)
+def _versions(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """List immutable versions (`v1`, `v2`, ...) of a study and its test-set touches."""
+    del who
+    study = args["study"]
+    entries = list(service.ledger.entries())
+    history = History.read(study, entries)
+    versions = [item.view() for item in study_versions_from_entries(study, entries)]
+    latest = next(reversed(history.runs.values()), None)
+    return {
+        "study": study,
+        "versions": versions,
+        "test_touches": count_test_touches(study, entries),
+        "follows": latest.document.study.follows if latest else None,
+        "tags": list(latest.document.study.tags) if latest else [],
+    }
+
+
+@operation("catalog", Power.READ)
+def _catalog(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Summarize every study in the ledger: latest version, kind, status, touches, and results."""
+    del who, args
+    entries = list(service.ledger.entries())
+    studies = sorted({entry.study for entry in entries if entry.study})
+    rows = []
+    for study in studies:
+        history = History.read(study, entries)
+        versions = study_versions_from_entries(study, entries)
+        latest_ver = versions[-1] if versions else None
+        latest_run = next(reversed(history.runs.values()), None)
+        rows.append(
+            {
+                "study": study,
+                "version": latest_ver.label if latest_ver else "",
+                "kind": latest_ver.kind if latest_ver else "",
+                "status": latest_ver.status if latest_ver else (
+                    "running" if latest_run and latest_run.active else (
+                        latest_run.outcome if latest_run else "new"
+                    )
+                ),
+                "test_touches": count_test_touches(study, entries),
+                "result": latest_ver.result_summary if latest_ver else "",
+                "runs": len(history.runs),
+                "real_runs": sum(len(v.runs) for v in versions),
+                "tags": list(latest_run.document.study.tags) if latest_run else [],
+                "follows": latest_run.document.study.follows if latest_run else None,
+                "hardware_mixed": bool(latest_ver and latest_ver.hardware.mixed),
+            }
+        )
+    return rows
 
 
 # Reports

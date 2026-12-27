@@ -168,9 +168,9 @@ def audit(ctx):
 
 STEPS = """\
 sendit run study.toml --practice
+sendit data seal study.toml
 sendit run study.toml --tune
 sendit check study.toml
-sendit data seal study.toml
 sendit freeze study.toml
 sendit run study.toml --confirm
 sendit audit study.toml

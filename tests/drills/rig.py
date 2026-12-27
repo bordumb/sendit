@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from sendit.adapters import search
-from sendit.adapters.agent.link import CommandLinks, receive_bytes, send_bytes
+from sendit.adapters.agent.link import CommandLinks, receive_file, send_file
 from sendit.adapters.ledger.sqlite import SqliteLedger
 from sendit.adapters.providers.local import LocalProvider
 from sendit.adapters.secrets import MemoryVault, SealedFiles
@@ -30,7 +30,7 @@ class Bench:
         self, project, *, shared=True, settings=FAST, provider=None, blobs=None, relay=None
     ):
         self.project = project
-        self.relay = relay or (send_bytes, receive_bytes)
+        self.relay = relay or (send_file, receive_file)
         self.home = project.root / "home"
         self.blobs = blobs or LocalBlobStore(self.home / "store")
         self.ledger = SqliteLedger(self.home / "ledger.db")

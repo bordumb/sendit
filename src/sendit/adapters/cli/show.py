@@ -134,12 +134,22 @@ def _gpus(node: dict[str, Any]) -> str:
 
 
 def _detail(job: dict[str, Any]) -> str:
+    notes: list[str] = []
     if failure := job["failure"]:
         text = failure.get("message") or failure.get("reason") or ""
-        return text.strip().splitlines()[0][:120] if text.strip() else ""
-    if job["values"]:
-        return "  ".join(f"{k}={v:.6g}" for k, v in list(job["values"].items())[:3])
-    return f"checkpoint at step {job['checkpoint_step']}" if job["checkpoint_step"] else ""
+        if text.strip():
+            notes.append(text.strip().splitlines()[0][:120])
+    elif job["values"]:
+        notes.append("  ".join(f"{k}={v:.6g}" for k, v in list(job["values"].items())[:3]))
+    elif job["checkpoint_step"]:
+        notes.append(f"checkpoint at step {job['checkpoint_step']}")
+    if bad := job.get("non_finite"):
+        notes.append("non-finite: " + ", ".join(f"{k}={v}" for k, v in sorted(bad.items())[:3]))
+    if logged := job.get("non_finite_logged"):
+        notes.append(
+            "NaN/Inf logged: " + ", ".join(f"{k}×{n}" for k, n in sorted(logged.items())[:3])
+        )
+    return " · ".join(notes)
 
 
 def failures(run: dict[str, Any]) -> None:

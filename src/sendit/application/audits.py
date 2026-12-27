@@ -12,6 +12,7 @@ from .evidence import readings
 from .history import History, PlanState, experiment_failed, outcomes
 from .plans import FrozenPlan
 from .state import JobState, JobStatus
+from .versions import HardwareAudit, inspect_hardware
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class AuditResult:
     failures: tuple[str, ...] = field(default_factory=tuple)
     largest: float = 0.0
     items: int = 0
+    hardware: HardwareAudit | None = None
 
     @property
     def passed(self) -> bool:
@@ -31,7 +33,7 @@ class AuditResult:
 
     def view(self) -> dict[str, Any]:
         """Return plain data."""
-        return {
+        out: dict[str, Any] = {
             "covered": self.covered,
             "total": self.total,
             "failures": list(self.failures),
@@ -39,6 +41,9 @@ class AuditResult:
             "items": self.items,
             "passed": self.passed,
         }
+        if self.hardware is not None:
+            out["hardware"] = self.hardware.view()
+        return out
 
 
 def scored_jobs(plan: FrozenPlan, states: Mapping[str, JobState]) -> list[Job]:
@@ -145,7 +150,13 @@ def audit_result(
         covered.add(target)
         largest = max(largest, abs(values["largest_difference"]))
         items += int(values["checked"])
-    return AuditResult(len(covered), len(wanted), tuple(sorted(failures)), largest, items)
+    nodes = {
+        name: node
+        for run in history.confirm_runs(plan)
+        for name, node in run.nodes.items()
+    }
+    hw = inspect_hardware(states.values(), nodes)
+    return AuditResult(len(covered), len(wanted), tuple(sorted(failures)), largest, items, hw)
 
 
 def audit_problem(values: Mapping[str, float], tolerance: float) -> str:

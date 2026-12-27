@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from statistics import fmean
@@ -52,7 +53,9 @@ def readings(document: StudyDocument, states: Mapping[str, JobState], metric: st
         wanted = {(job.stage, job.task) for job in jobs if is_score(document, job)}
     else:
         wanted = {
-            (s.job.stage, s.job.task) for s in states.values() if metric in _values(s)
+            (s.job.stage, s.job.task)
+            for s in states.values()
+            if metric in _values(s) or metric in _non_finite(s)
         } or _last_steps(jobs)
     found = []
     for job in jobs:
@@ -63,7 +66,9 @@ def readings(document: StudyDocument, states: Mapping[str, JobState], metric: st
         status: Literal["ok", "failed", "missing"] = "missing"
         if state.status is JobStatus.DONE and value is not None:
             status = "ok"
-        elif _broken(job, states):
+        elif (
+            state.status is JobStatus.DONE and metric in _non_finite(state)
+        ) or _broken(job, states):
             status = "failed"
         found.append(
             Reading(
@@ -85,8 +90,26 @@ def is_score(document: StudyDocument, job: Job) -> bool:
     return document.evaluator is not None and job.stage == "score"
 
 
-def _values(state: JobState) -> Mapping[str, float]:
-    return (state.result or {}).get("values", {}) if state.status is JobStatus.DONE else {}
+def _values(state: JobState) -> dict[str, float]:
+    if state.status is not JobStatus.DONE:
+        return {}
+    raw = (state.result or {}).get("values", {})
+    return {
+        name: float(value)
+        for name, value in raw.items()
+        if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    }
+
+
+def _non_finite(state: JobState) -> dict[str, str]:
+    if state.status is not JobStatus.DONE:
+        return {}
+    result = state.result or {}
+    found = {str(name): str(label) for name, label in result.get("non_finite", {}).items()}
+    for name, value in result.get("values", {}).items():
+        if isinstance(value, float) and not math.isfinite(value):
+            found.setdefault(str(name), str(value))
+    return found
 
 
 def _last_steps(jobs: Sequence[Job]) -> set[tuple[str, str]]:
@@ -301,7 +324,22 @@ def _by_item(
                     f"{part.job.key} has no per-item scores. For unit = 'item', return "
                     f'{{"items": {{"{claim.metric}": [...]}}}} from the scoring function'
                 )
-            scores.setdefault(arm, []).append([float(value) for value in values])
+            finite_items: list[float] = []
+            diverged = False
+            for value in values:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int | float)
+                    or not math.isfinite(value)
+                ):
+                    diverged = True
+                    break
+                finite_items.append(float(value))
+            if diverged:
+                failed[arm] += 1
+                broken[arm] += failure is None
+                continue
+            scores.setdefault(arm, []).append(finite_items)
             groups = groups or record.get("groups")
     found = {}
     lengths = {len(row) for rows in scores.values() for row in rows}

@@ -127,7 +127,7 @@ class S3BlobStore:
                 # 409 means another writer is busy with the same name right now.
                 if exc.code < 500 and exc.code not in (408, 409, 429):
                     raise error from None
-            except OSError as exc:
+            except (OSError, http.client.HTTPException) as exc:
                 error = StoreError(0, str(getattr(exc, "reason", exc)), action)
             finally:
                 if isinstance(body, Path):
@@ -292,7 +292,10 @@ def _checksum(sha256: str) -> str:
 
 
 def _code(error: urllib.error.HTTPError) -> str:
-    text = error.read(4000).decode(errors="replace")
+    try:
+        text = error.read(4000).decode(errors="replace")
+    except (OSError, http.client.HTTPException):
+        return str(error.reason or f"HTTP {error.code}")
     start, end = text.find("<Code>"), text.find("</Code>")
     code = text[start + 6 : end] if 0 <= start < end else (error.reason or f"HTTP {error.code}")
     if error.code == 403 and "<Code>" not in text:

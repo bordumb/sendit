@@ -89,7 +89,13 @@ class SignFlip:
         if not differences:
             raise ValueError("there are no pairs to compare")
         held = [1] * len(differences) if sizes is None else list(sizes)
+        if len(held) != len(differences) or any(size < 1 for size in held):
+            raise ValueError("group sizes must be positive and match the number of pairs")
         totals = [float(item) for item in differences]
+        if not all(math.isfinite(item) for item in totals):
+            raise ValueError("paired differences must be finite numbers")
+        if not math.isfinite(level) or not (0.0 < level <= 1.0):
+            raise ValueError("significance level must be finite and in (0, 1]")
         kind = _Exact if len(totals) <= EXACT_PAIRS else _Sampled
         upper, lower = kind(totals, held), kind([-t for t in totals], held)
         mean = math.fsum(totals) / sum(held)
@@ -174,12 +180,17 @@ class CustomStatistics:
         self, differences: Sequence[float], level: float, sizes: Sequence[int] | None = None
     ) -> Estimate:
         """Call the function."""
+        if not differences:
+            raise ValueError("there are no pairs to compare")
+        totals = [float(item) for item in differences]
+        if not all(math.isfinite(item) for item in totals):
+            raise ValueError("paired differences must be finite numbers")
         if sizes is not None and any(size != 1 for size in sizes):
             raise ValueError("a custom test cannot be used with grouped items")
-        p, low, high = self._function(list(differences), level)
+        p, low, high = self._function(totals, level)
         return Estimate(
-            pairs=len(differences),
-            mean=fmean(differences),
+            pairs=len(totals),
+            mean=fmean(totals),
             p=float(p),
             level=level,
             low=None if low is None else float(low),

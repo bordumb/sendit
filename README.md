@@ -1,28 +1,51 @@
 # sendit
 
+![alt text](docs/images/logo.png)
+
 Launch AI experiments with one command, run them anywhere from your laptop to a multi-GPU cluster, and get results you can defend.
 
 Write your experiment as plain Python and describe it in one short, type-checked study file. `sendit` finds the machines, shares out the work, saves checkpoints, recovers from failures and shuts everything down when it is done. To move from your laptop to your own servers, a rented cloud GPU or a shared cluster, you change the target and leave the experiment alone. When an idea looks promising, the same tool helps you test it properly: it tunes every method equally, fixes the plan before you see results, keeps test data sealed, and reports every run, including the ones that failed.
 
 ## Start
 
-```bash
-uv run sendit init
-```
+You need [uv](https://docs.astral.sh/uv/) and [Rust](https://rustup.rs). Build the small program that runs your jobs, once:
 
 ```bash
-uv run sendit run study.toml
+cargo build --release --manifest-path agent/Cargo.toml
 ```
 
-`init` makes a small study that runs as it is. The second command runs it on this computer. Running it again does nothing, because every result is already there.
-
-## Keep many experiments together
+Create an experiment. Each one gets the next number, so this makes `experiments/00001_my-first-experiment/`:
 
 ```bash
-uv run sendit new slot-vs-lfu
+uv run sendit new my-first-experiment
 ```
 
-This adds `experiments/slot-vs-lfu/`, with a study that runs and empty `docs/papers`, `docs/notes` and `docs/figures` folders. Every experiment in `experiments/` shares the same machines, history and results. Add `--template compare` to start with a rival, a claim, a scorer and an audit.
+Run it on this computer:
+
+```bash
+cd experiments/00001_my-first-experiment && uv run sendit run study.toml
+```
+
+It works as it is. Running it again does nothing, because every result is already there. Now edit `study.toml` and the code in `src/` to make it yours:
+
+```text
+experiments/                    ignored by git, shared by every experiment
+├── sendit.toml                 settings
+├── targets/                    machines to run on
+├── data/                       datasets
+└── 00001_my-first-experiment/
+    ├── README.md               question, status, what you learned
+    ├── study.toml              settings, seeds, steps
+    ├── docs/                   papers/, notes/, figures/
+    ├── exports/                tables and plots
+    └── src/                    your code
+```
+
+- **Comparing methods?** Add `--template compare` to start with rivals, a claim, a scorer and an audit
+- **Stay in the experiment's folder** when you run `sendit`, so that all experiments share one history
+- **Back it up.** Git ignores `experiments/`, so nothing in it is saved elsewhere unless you arrange it
+
+AI agents and people who want every step: see [AGENTS.md](AGENTS.md).
 
 ## What it does
 

@@ -42,6 +42,28 @@ def visible_values(run: RunState, state: JobState) -> dict[str, Any]:
     return {name: value for name, value in values.items() if not _is_score(name, secret)}
 
 
+def visible_non_finite(run: RunState, state: JobState) -> dict[str, str]:
+    """Return non-finite metric labels without leaking hidden confirm scores."""
+    found = dict((state.result or {}).get("non_finite", {}))
+    if not found or not scores_hidden(run):
+        return found
+    if _scores(run, state.job):
+        return {}
+    secret = _secret_names(run)
+    return {name: value for name, value in found.items() if not _is_score(name, secret)}
+
+
+def visible_non_finite_logged(run: RunState, state: JobState) -> dict[str, int]:
+    """Return counts of live non-finite metrics logged during a job, respecting confirm hiding."""
+    found = dict(state.non_finite_logged)
+    if not found or not scores_hidden(run):
+        return found
+    if _scores(run, state.job):
+        return {}
+    secret = _secret_names(run)
+    return {name: count for name, count in found.items() if not _is_score(name, secret)}
+
+
 def visible_text(run: RunState, state: JobState | None, text: str) -> str:
     """Return log text, without lines that mention a hidden score."""
     if not scores_hidden(run):
@@ -87,7 +109,7 @@ def run_summary(run: RunState, now: float, note: str = "") -> dict[str, Any]:
 
 def _job(run: RunState, state: JobState) -> dict[str, Any]:
     failure = state.failure if state.status is not JobStatus.DONE else None
-    return {
+    item: dict[str, Any] = {
         "key": state.job.key,
         "id": state.job.id,
         "stage": state.job.stage,
@@ -104,7 +126,31 @@ def _job(run: RunState, state: JobState) -> dict[str, Any]:
         and {key: failure.get(key) for key in ("kind", "message", "traceback", "reason")},
         "values": visible_values(run, state),
         "usage": (state.result or {}).get("usage"),
+        "resources": state.job.resources.model_dump(mode="json"),
     }
+    if bad := visible_non_finite(run, state):
+        item["non_finite"] = bad
+    if logged_bad := visible_non_finite_logged(run, state):
+        item["non_finite_logged"] = logged_bad
+    if state.reused and state.result:
+        if from_run := state.result.get("from_run"):
+            item["from_run"] = from_run
+        if from_study := state.result.get("from_study"):
+            item["from_study"] = from_study
+    if state.result and isinstance(state.result.get("hardware"), dict):
+        item["hardware"] = state.result["hardware"]
+    return item
+
+
+def _node_cuda(node: NodeInfo) -> str | None:
+    if not node.hardware:
+        return None
+    if raw := node.hardware.get("cuda"):
+        return str(raw)
+    gpus = node.hardware.get("gpus") or ()
+    if gpus and isinstance(gpus[0], dict) and gpus[0].get("cuda"):
+        return str(gpus[0]["cuda"])
+    return None
 
 
 def _node(node: NodeInfo) -> dict[str, Any]:
@@ -114,6 +160,10 @@ def _node(node: NodeInfo) -> dict[str, Any]:
         "gpus": node.gpus,
         "gpu_model": node.shape.gpu_model if node.shape else None,
         "vram_gb": node.shape.vram_gb if node.shape else None,
+        "cpus": node.shape.cpus if node.shape else None,
+        "memory_gb": node.shape.memory_gb if node.shape else None,
+        "cuda": _node_cuda(node),
+        "local": node.local,
         "hourly_usd": node.hourly_usd,
         "requested_at": node.requested_at,
         "released_at": node.released_at,

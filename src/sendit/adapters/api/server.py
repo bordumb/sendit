@@ -92,7 +92,7 @@ class _Handler(BaseHTTPRequestHandler):
         return who
 
     def _send(self, status: int, answer: Any) -> None:
-        data = json.dumps(answer).encode()
+        data = json.dumps(answer, allow_nan=False).encode()
         # A body nobody read would be mistaken for the next request.
         if self._unread:
             self.close_connection = True

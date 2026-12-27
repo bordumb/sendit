@@ -82,7 +82,7 @@ def find_credential(where: str, reference: str | None, credentials: Credentials)
     if where == "providers.runpod" and reference in (None, "ambient"):
         from .runpod import find_key
 
-        return find_key()
+        return find_key(start=credentials.env_root)
     if reference is None or reference in WORDS:
         return None
     return credentials.resolve(reference)
@@ -100,7 +100,7 @@ def runpod(context: Context) -> AllocationPort:
     from .runpod import RunpodProvider, find_key
 
     found = context.secret("ambient")
-    key = find_key() if found == "ambient" else found
+    key = find_key(start=context.credentials.env_root) if found == "ambient" else found
     return RunpodProvider(key, context.folder, **context.options)
 
 

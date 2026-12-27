@@ -9,7 +9,7 @@ from typing import Any
 from ..domain.jobs import BlobRef, Job, Plan
 from ..domain.ledger import Actor
 from ..domain.primitives import canonical_digest
-from ..domain.study import StudyDocument
+from ..domain.study import Mode, StudyDocument
 from ..domain.target import Target
 from ..ports.storage import BlobStorePort
 from .bundling import SourceFile, build_archive, collect_sources, source_digest
@@ -63,7 +63,8 @@ def lock_build(lock: Path, version: str, blobs: BlobStorePort) -> EnvironmentBui
         files.append(SourceFile(project.name, project, executable=False))
         command = ("uv", "sync", "--frozen", "--no-install-project", "--no-dev", "-p", version)
     else:
-        script = f'uv venv -q -p "{version}" .venv && uv pip install -q -r "{lock.name}"'
+        # Named, because uv would otherwise install into whatever environment is active.
+        script = f'uv venv -q -p "{version}" .venv && uv pip install -q -p .venv -r "{lock.name}"'
         command = ("/bin/sh", "-c", script)
     archive = blobs.put_bytes(build_archive(sorted(files, key=lambda item: item.name)))
     return EnvironmentBuild(
@@ -92,16 +93,39 @@ def build_submission(
     max_usd: float | None = None,
 ) -> Submission:
     """Compile a study and store everything its jobs need."""
+    compile_doc = document
+    if (
+        selection.mode is Mode.PRACTICE
+        and purpose != "smoke"
+        and target.backend == "local"
+        and target.node.gpus == 0
+    ):
+        compile_doc = document.model_copy(
+            update={
+                "stages": tuple(
+                    stage.model_copy(
+                        update={
+                            "resources": stage.resources.model_copy(
+                                update={"gpus": 0, "vram_gb": None, "max_jobs_per_gpu": None}
+                            )
+                        }
+                    )
+                    for stage in document.stages
+                )
+            }
+        )
     if jobs is None:
-        found = gather_facts(document, project_root, sealed)
-        plan = Compiler(document, found).plan(selection)
+        found = gather_facts(compile_doc, project_root, sealed)
+        plan = Compiler(compile_doc, found).plan(selection)
     else:
         plan = Plan(jobs=tuple(jobs), fixed=document.study.fixed or frozen is not None)
     paths = dataset_paths(document, project_root)
     for sha256 in {d.sha256 for job in plan.jobs for d in job.datasets if not d.sealed}:
         if not blobs.has(sha256):
             blobs.put_file(paths[sha256], expected=sha256)
-    on_this_machine = target.backend == "local"
+    # Job IDs name the lock file, so its packages must really be used, here as on rented machines.
+    # Somebody who names a Python for this computer has built its environment already.
+    ready = target.backend == "local" and "python" in target.options
     return Submission(
         request_id=request_id,
         document=document,
@@ -110,7 +134,7 @@ def build_submission(
         plan=plan,
         code=upload_code(document, project_root, blobs),
         python=python,
-        environment=None if on_this_machine else environment_build(document, project_root, blobs),
+        environment=None if ready else environment_build(document, project_root, blobs),
         actor=actor,
         frozen=frozen,
         purpose=purpose,

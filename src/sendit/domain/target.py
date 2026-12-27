@@ -99,6 +99,7 @@ class Target(DomainModel):
     node: NodeSpec = NodeSpec()
     lease: Lease | None = None
     isolation: Literal["declared", "enforced"] = "declared"
+    cpu_stages: Literal["auto", "local", "remote"] = "auto"
     options: dict[str, Any] = Field(default_factory=dict)
 
     @classmethod

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -63,6 +64,8 @@ class JobState:
     reused: bool = False
     started_at: float | None = None
     ended_at: float | None = None
+    non_finite_logged: dict[str, int] = field(default_factory=dict)
+    non_finite_points: int = 0
 
 
 @dataclass
@@ -81,6 +84,7 @@ class NodeInfo:
     hardware: dict[str, Any] = field(default_factory=dict)
     gpus: int = 0
     no_stock: bool = False
+    local: bool = False
 
     @property
     def usable(self) -> bool:
@@ -146,7 +150,11 @@ class RunState:
 
     def requested(self) -> int:
         """How much was really rented over the whole run, in the target's own unit."""
-        return sum(self.target.weight(n.gpus) for n in self.nodes.values() if not n.no_stock)
+        return sum(
+            self.target.weight(n.gpus)
+            for n in self.nodes.values()
+            if not n.no_stock and not n.local
+        )
 
     @classmethod
     def begin(cls, entry: Entry) -> RunState:
@@ -181,6 +189,8 @@ def _attempt_started(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     job.shared = any(place.shared for place in job.places)
     job.ranks_done = {}
     job.started_at = entry.time
+    job.non_finite_logged = {}
+    job.non_finite_points = 0
 
 
 def _rank_done(run: RunState, _: Entry, data: dict[str, Any]) -> None:
@@ -235,9 +245,13 @@ def _job_cancelled(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
 
 
 def _node_requested(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
+    is_local = bool(data.get("local", False))
     for name in data["names"]:
-        run.nodes[name] = NodeInfo(name, entry.time, data["hourly_usd"], gpus=data["gpus"])
-    run.lease_ends = data["lease_ends"]
+        run.nodes[name] = NodeInfo(
+            name, entry.time, data["hourly_usd"], gpus=data["gpus"], local=is_local
+        )
+    if not is_local and data.get("lease_ends") is not None:
+        run.lease_ends = data["lease_ends"]
 
 
 def _node_ready(run: RunState, _: Entry, data: dict[str, Any]) -> None:
@@ -287,15 +301,42 @@ def _finished(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     run.finished_at, run.outcome = entry.time, data["outcome"]
 
 
+_NON_FINITE_TEXT = frozenset({"nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
+
+
+def _is_non_finite_metric(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, str):
+        return value.strip().lower() in _NON_FINITE_TEXT
+    return False
+
+
 def _metrics(run: RunState, _: Entry, data: dict[str, Any]) -> None:
     run.metric_marks[data["node"]] = data["event"]
+    job = run.jobs.get(data["job_id"])
+    for point in data["points"]:
+        values = point.get("values") or {}
+        saw_non_finite = False
+        for name, value in values.items():
+            if _is_non_finite_metric(value):
+                saw_non_finite = True
+                if job is not None:
+                    key = str(name)
+                    job.non_finite_logged[key] = job.non_finite_logged.get(key, 0) + 1
+        if saw_non_finite and job is not None:
+            job.non_finite_points += 1
     search = run.document.search
     if search is None or search.watch is None or run.submission.purpose != "search":
         return
     for point in data["points"]:
         if point.get("step") is not None and search.watch in point["values"]:
-            line = run.curves.setdefault(data["job_id"], [])
-            line.append((point["step"], point["values"][search.watch]))
+            value = point["values"][search.watch]
+            if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value):
+                line = run.curves.setdefault(data["job_id"], [])
+                line.append((point["step"], float(value)))
 
 
 def _peeked(run: RunState, _entry: Entry, _data: dict[str, Any]) -> None:

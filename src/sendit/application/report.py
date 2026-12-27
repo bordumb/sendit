@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from statistics import fmean
 from typing import Any
@@ -18,6 +19,7 @@ from .history import History, PlanState, outcomes
 from .labels import Case, labels, openings
 from .state import JobState, JobStatus, RunState
 from .tuning import effort
+from .versions import count_test_touches, inspect_hardware, study_versions_from_entries
 
 type FindTest = Callable[[str], StatisticsPort]
 
@@ -68,12 +70,26 @@ def build(
         NotFinishedError: If showing it would reveal hidden scores.
         ValueError: If the ledger has nothing about this study.
     """
-    history = History.read(study, study_entries(entries, study, upto))
+    kept = list(entries)
+    scoped = study_entries(kept, study, upto)
+    history = History.read(study, scoped)
     if not history.last_seq:
         raise ValueError(f"the ledger has nothing about a study called {study!r}")
+    all_upto = [entry for entry in kept if entry.seq <= history.last_seq]
     plan = history.current
     body = _exploratory(history) if plan is None else confirmed(history, plan, find_test, records)
-    body = plain({"format": REPORT_FORMAT, "study": study, "upto": history.last_seq, **body})
+    versions = [item.view() for item in study_versions_from_entries(study, all_upto)]
+    touches = count_test_touches(study, all_upto)
+    body = plain(
+        {
+            "format": REPORT_FORMAT,
+            "study": study,
+            "upto": history.last_seq,
+            **body,
+            "versions": versions,
+            "test_touches": touches,
+        }
+    )
     return {"id": f"{canonical_digest(body)[:8]}-{history.last_seq}", **body}
 
 
@@ -145,7 +161,12 @@ def confirmed(
     runs = history.confirm_runs(plan)
     metrics = {claim.metric for claim in document.claims}
     logged = {
-        name for s in states.values() for name in (s.result or {}).get("values", {})
+        name
+        for s in states.values()
+        for name in (
+            *(s.result or {}).get("values", {}),
+            *(s.result or {}).get("non_finite", {}),
+        )
     } - metrics
     ids = {version.id for version in history.chain(plan)}
     reads = openings(history, ids)
@@ -156,7 +177,10 @@ def confirmed(
         arm for claim in document.claims for arm in (claim.treatment, *claim.baselines)
     )
     deleted = {run.id: history.deleted[run.id] for run in runs if run.id in history.deleted}
-    return {
+    non_finite = _non_finite_records(states.values())
+    nodes = {name: node for run in runs for name, node in run.nodes.items()}
+    hardware = inspect_hardware(states.values(), nodes).view()
+    body: dict[str, Any] = {
         "kind": "confirm",
         "claims": [_claim(result) for result in case.results],
         "labels": [label.model_dump(mode="json") for label in labels(case)],
@@ -201,10 +225,14 @@ def confirmed(
         },
         "changes": _changes(history, plan, find_test, records),
         "files_deleted": deleted,
+        "hardware": hardware,
         "scores": _scores(case),
         "refused": history.refused,
         "spent_usd": round(sum(run.spent(history.last_time) for run in history.runs.values()), 2),
     }
+    if non_finite:
+        body["non_finite"] = non_finite
+    return body
 
 
 def _claim(result: Any) -> dict[str, Any]:
@@ -306,11 +334,17 @@ def _exploratory(history: History) -> dict[str, Any]:
     explored = history.explored()
     newest = explored[-1] if explored else next(reversed(history.runs.values()), None)
     table: list[dict[str, Any]] = []
+    non_finite: list[dict[str, Any]] = []
+    hardware: dict[str, Any] = {"labels": [], "fingerprints": [], "mixed": False, "warning": ""}
     if newest is not None:
-        states = outcomes(explored or [newest])
+        source_runs = explored or [newest]
+        states = outcomes(source_runs)
         table = _summary([state for state in states.values()])
+        non_finite = _non_finite_records(states.values())
+        nodes = {name: node for run in source_runs for name, node in run.nodes.items()}
+        hardware = inspect_hardware(states.values(), nodes).view()
     others = [run for run in history.runs.values() if run not in explored]
-    return {
+    body: dict[str, Any] = {
         "kind": "exploratory",
         "summary": table,
         "runs": {
@@ -318,6 +352,7 @@ def _exploratory(history: History) -> dict[str, Any]:
             "practice_and_checks": _explore_counts(others),
         },
         "failures": _failures(s for run in explored for s in run.jobs.values()),
+        "hardware": hardware,
         "tuning": {
             arm: {"trials": item.trials, "gpu_hours": round(item.gpu_seconds / 3600, 4)}
             for arm, item in sorted(effort(explored).items())
@@ -325,11 +360,32 @@ def _exploratory(history: History) -> dict[str, Any]:
         "refused": history.refused,
         "spent_usd": round(sum(run.spent(history.last_time) for run in history.runs.values()), 2),
     }
+    if non_finite:
+        body["non_finite"] = non_finite
+    return body
+
+
+def _non_finite_map(state: JobState) -> dict[str, str]:
+    result = state.result or {}
+    found = {str(name): str(label) for name, label in result.get("non_finite", {}).items()}
+    for name, value in result.get("values", {}).items():
+        if isinstance(value, float) and not math.isfinite(value):
+            found.setdefault(str(name), str(value))
+    return dict(sorted(found.items()))
+
+
+def _non_finite_records(states: Iterable[JobState]) -> list[dict[str, Any]]:
+    found = []
+    for state in states:
+        if bad := _non_finite_map(state):
+            found.append({"job": state.job.key, "metrics": bad})
+    return found
 
 
 def _summary(states: Sequence[JobState]) -> list[dict[str, Any]]:
     by_id: Mapping[str, JobState] = {state.job.id: state for state in states}
     groups: dict[tuple[str, ...], dict[str, list[float]]] = {}
+    bad_counts: dict[tuple[str, ...], dict[str, int]] = {}
     seeds: dict[tuple[str, ...], set[int]] = {}
 
     def settings(job: Job) -> str:
@@ -344,10 +400,23 @@ def _summary(states: Sequence[JobState]) -> list[dict[str, Any]]:
         axes = " ".join(f"{k}={v}" for k, v in job.axes.items() if k != "arm")
         key = (job.task, job.arm or "", axes, settings(job))
         seeds.setdefault(key, set()).add(job.seed)
-        for name, value in (state.result or {}).get("values", {}).items():
-            groups.setdefault(key, {}).setdefault(name, []).append(value)
-    return [
-        {
+        values = (state.result or {}).get("values", {})
+        bad = _non_finite_map(state)
+        if values or bad:
+            groups.setdefault(key, {})
+        for name, value in values.items():
+            if (
+                isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            ):
+                groups[key].setdefault(name, []).append(float(value))
+        for name in bad:
+            counts_for_key = bad_counts.setdefault(key, {})
+            counts_for_key[name] = counts_for_key.get(name, 0) + 1
+    rows: list[dict[str, Any]] = []
+    for key, values in sorted(groups.items()):
+        row: dict[str, Any] = {
             "task": key[0],
             "arm": key[1],
             "axes": key[2],
@@ -355,5 +424,7 @@ def _summary(states: Sequence[JobState]) -> list[dict[str, Any]]:
             "seeds": len(seeds[key]),
             "means": {name: fmean(found) for name, found in sorted(values.items())},
         }
-        for key, values in sorted(groups.items())
-    ]
+        if bad_counts.get(key):
+            row["non_finite"] = dict(sorted(bad_counts[key].items()))
+        rows.append(row)
+    return rows

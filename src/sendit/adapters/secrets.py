@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from ..domain.jobs import BlobRef
+from .dotenv import read_dotenv
 from .files import write_atomic
 
 SCHEMES = ("env", "keychain", "file", "command")
@@ -39,9 +40,17 @@ def check_reference(reference: str) -> str:
 class Credentials:
     """Resolves references when they are needed, never before."""
 
-    def __init__(self, helpers: Mapping[str, Iterable[str]] | None = None) -> None:
-        """Remember the configured helper commands."""
+    def __init__(
+        self, helpers: Mapping[str, Iterable[str]] | None = None, *, env_root: Path | None = None
+    ) -> None:
+        """Remember the configured helper commands and optional `.env` search root."""
         self._helpers = {name: tuple(words) for name, words in (helpers or {}).items()}
+        self._env_root = env_root
+
+    @property
+    def env_root(self) -> Path | None:
+        """Directory from which `.env` fallback lookup starts."""
+        return self._env_root
 
     def resolve(self, reference: str) -> str:
         """Return the value behind a reference.
@@ -64,9 +73,15 @@ class Credentials:
         return value
 
     def _from_env(self, name: str) -> str:
-        if name not in os.environ:
-            raise CredentialError(f"the environment variable {name} is not set")
-        return os.environ[name].strip()
+        if name in os.environ and os.environ[name].strip():
+            return os.environ[name].strip()
+        if self._env_root is not None:
+            found = read_dotenv(self._env_root).get(name, "").strip()
+            if found:
+                return found
+        raise CredentialError(
+            f"the environment variable {name} is not set (export it or put {name}=... in .env)"
+        )
 
     def _from_file(self, name: str) -> str:
         path = Path(name).expanduser()

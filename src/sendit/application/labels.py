@@ -21,6 +21,7 @@ from .evidence import ClaimResult, Reading, repeat_noise
 from .history import History, PlanState, Read
 from .state import JobState, JobStatus
 from .tuning import Effort
+from .versions import inspect_hardware
 
 TUNING_CUTOFF = 0.8
 _SIZE_NAMES = ("model_size", "parameters", "num_parameters", "n_params")
@@ -426,6 +427,27 @@ def _mixed_gpus(case: Case) -> Iterator[Label]:
                 fix="Name one GPU model in the target",
                 claims=(claim.name,),
             )
+
+
+@rule
+def _mixed_hardware(case: Case) -> Iterator[Label]:
+    if not case.started:
+        return
+    nodes = {
+        name: node
+        for run in case.history.confirm_runs(case.plan)
+        for name, node in run.nodes.items()
+    }
+    hw = inspect_hardware(case.states.values(), nodes)
+    if hw.mixed:
+        yield Label(
+            id="mixed-hardware-version",
+            level=Level.CAUTION,
+            title="Mixed hardware/CUDA stacks within a version",
+            detail=f"Jobs ran across different hardware or CUDA stacks: {_listed(hw.labels)}",
+            fix="Pin one GPU model, driver/CUDA image digest, and target for the entire version",
+            claims=_all(case),
+        )
 
 
 @rule

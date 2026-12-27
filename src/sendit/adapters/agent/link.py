@@ -7,26 +7,38 @@ Locally the command is `sendit-agent connect`. Elsewhere it is the same thing be
 from __future__ import annotations
 
 import base64
+import binascii
 import contextlib
+import hashlib
 import json
 import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
+from pathlib import Path
 from typing import IO, Any
 
 from ...domain.primitives import tuples
 from ...domain.wire import PROTOCOL, AgentEvent, AgentHello
 from ...ports.nodes import LinkError, NodeLink, NodeReport, StaleCoordinatorError
+from ..storage.local import CorruptBlobError
 
 _START_SECONDS = 45.0
-PIECE = 512 * 1024
+PIECE = 1024 * 1024
 
 
 class CommandLink:
     """One open conversation."""
 
-    def __init__(self, command: tuple[str, ...], *, epoch: int, since: int) -> None:
+    def __init__(
+        self,
+        command: tuple[str, ...],
+        *,
+        epoch: int,
+        since: int,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         """Start the command and say hello."""
         self._process = subprocess.Popen(
             command,
@@ -35,6 +47,7 @@ class CommandLink:
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
+        self._clock = clock
         self._write = threading.Lock()
         self._state = threading.Condition()
         self._replies: dict[int, dict[str, Any]] = {}
@@ -43,7 +56,7 @@ class CommandLink:
         self._ended = False
         self.replaced = False
         self._errors: deque[bytes] = deque(maxlen=20)
-        self.last_heard = time.monotonic()
+        self.last_heard = self._clock()
         self.lease_left = 0.0
         threading.Thread(target=self._listen, args=(self._process.stdout,), daemon=True).start()
         threading.Thread(target=self._collect, args=(self._process.stderr,), daemon=True).start()
@@ -69,16 +82,36 @@ class CommandLink:
                 self._errors.append(line)
 
     def _listen(self, stream: IO[bytes]) -> None:
-        with stream, contextlib.suppress(ValueError):
-            for line in stream:
-                self._receive(json.loads(line))
+        with stream:
+            try:
+                for line in stream:
+                    try:
+                        message = json.loads(line)
+                    except ValueError as exc:
+                        preview = line.decode(errors="replace").strip()[:200]
+                        self._errors.append(
+                            f"invalid JSON from agent ({exc}): {preview}\n".encode()
+                        )
+                        break
+                    if not isinstance(message, dict):
+                        self._errors.append(
+                            f"unexpected agent message type {type(message).__name__}\n".encode()
+                        )
+                        break
+                    try:
+                        self._receive(message)
+                    except (ValueError, KeyError, TypeError) as exc:
+                        self._errors.append(f"malformed agent message: {exc}\n".encode())
+                        break
+            except OSError as exc:
+                self._errors.append(f"stream read failed: {exc}\n".encode())
         with self._state:
             self._ended = True
             self._state.notify_all()
 
     def _receive(self, message: dict[str, Any]) -> None:
         with self._state:
-            self.last_heard = time.monotonic()
+            self.last_heard = self._clock()
             if "reply" in message:
                 self._replies[message["reply"]] = message
             elif "seq" in message:
@@ -94,7 +127,11 @@ class CommandLink:
         with self._write:
             self._next += 1
             number = self._next
-            line = json.dumps({"id": number, "op": op, "args": args or {}}).encode() + b"\n"
+            try:
+                payload = json.dumps({"id": number, "op": op, "args": args or {}}, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise LinkError(f"cannot encode {op} request: {exc}") from exc
+            line = payload.encode() + b"\n"
             try:
                 if self._process.stdin is None:
                     raise LinkError("the link has no input")
@@ -146,6 +183,60 @@ class CommandLinks:
         return CommandLink(node.connect, epoch=epoch, since=since)
 
 
+def _decode_chunk(answer: Any, sha256: str, offset: int) -> tuple[bytes, bool]:
+    if not isinstance(answer, dict) or not isinstance(answer.get("data"), str):
+        raise LinkError(f"malformed get reply for {sha256[:12]} at offset {offset}")
+    last = answer.get("last")
+    if not isinstance(last, bool):
+        raise LinkError(f"malformed get reply for {sha256[:12]} at offset {offset}")
+    try:
+        part = base64.b64decode(answer["data"], validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise LinkError(f"invalid base64 for {sha256[:12]} at offset {offset}: {exc}") from exc
+    if not part and not last:
+        raise LinkError(f"transfer of {sha256[:12]} stalled at offset {offset}")
+    return part, last
+
+
+def send_file(link: NodeLink, sha256: str, source: Path) -> None:
+    """Stream a file through the link in fixed-size chunks without buffering it in RAM."""
+    offset = 0
+    with source.open("rb") as handle:
+        piece = handle.read(PIECE)
+        while True:
+            nxt = handle.read(PIECE) if piece else b""
+            last = not nxt
+            text = base64.b64encode(piece).decode()
+            link.call("put", {"sha256": sha256, "offset": offset, "data": text, "last": last})
+            offset += len(piece)
+            if last:
+                return
+            piece = nxt
+
+
+def receive_file(link: NodeLink, sha256: str, destination: Path) -> str:
+    """Stream a file from the link directly to disk and verify its SHA-256."""
+    digest = hashlib.sha256()
+    offset = 0
+    with destination.open("wb") as output:
+        while True:
+            answer = link.call("get", {"sha256": sha256, "offset": offset})
+            part, last = _decode_chunk(answer, sha256, offset)
+            if part:
+                output.write(part)
+                digest.update(part)
+                offset += len(part)
+            if last:
+                output.flush()
+                break
+    actual = digest.hexdigest()
+    if actual != sha256:
+        raise CorruptBlobError(
+            f"transfer of {sha256[:12]} corrupted: got {actual[:12]}, expected {sha256[:12]}"
+        )
+    return actual
+
+
 def send_bytes(link: NodeLink, sha256: str, data: bytes) -> None:
     """Send a file through the link, for stores that have no download links."""
     offset = 0
@@ -162,11 +253,19 @@ def send_bytes(link: NodeLink, sha256: str, data: bytes) -> None:
 def receive_bytes(link: NodeLink, sha256: str) -> bytes:
     """Fetch a file through the link, for stores that have no upload links."""
     parts: list[bytes] = []
+    digest = hashlib.sha256()
     offset = 0
     while True:
         answer = link.call("get", {"sha256": sha256, "offset": offset})
-        part = base64.b64decode(answer["data"])
-        parts.append(part)
-        offset += len(part)
-        if answer["last"]:
+        part, last = _decode_chunk(answer, sha256, offset)
+        if part:
+            parts.append(part)
+            digest.update(part)
+            offset += len(part)
+        if last:
+            actual = digest.hexdigest()
+            if actual != sha256:
+                raise CorruptBlobError(
+                    f"transfer of {sha256[:12]} corrupted: got {actual[:12]}, expected {sha256[:12]}"
+                )
             return b"".join(parts)

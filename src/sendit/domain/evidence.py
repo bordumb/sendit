@@ -7,7 +7,7 @@ from enum import StrEnum
 
 from pydantic import Field
 
-from .primitives import DomainModel
+from .primitives import DomainModel, FiniteFloat
 
 ERROR_RATE = 0.05
 
@@ -36,11 +36,11 @@ class Estimate(DomainModel):
     """
 
     pairs: int
-    mean: float
-    p: float
-    level: float
-    low: float | None
-    high: float | None
+    mean: FiniteFloat
+    p: FiniteFloat
+    level: FiniteFloat
+    low: FiniteFloat | None
+    high: FiniteFloat | None
 
 
 def verdict(low: float | None, high: float | None, min_effect: float) -> Verdict:
@@ -124,13 +124,13 @@ class Comparison(DomainModel):
     baseline: str
     decides: bool = True
     estimate: Estimate | None = None
-    low: float | None = None
-    high: float | None = None
+    low: FiniteFloat | None = None
+    high: FiniteFloat | None = None
     verdict: Verdict = Field(strict=False)
     missing_pairs: int = 0
     failed_pairs: int = 0
-    treatment_mean: float | None = None
-    baseline_mean: float | None = None
+    treatment_mean: FiniteFloat | None = None
+    baseline_mean: FiniteFloat | None = None
 
 
 __all__ = [

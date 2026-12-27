@@ -65,6 +65,7 @@ class Offer(DomainModel):
     stock: str = "unknown"
     detail: str = ""
     shape: NodeShape | None = None
+    cuda_versions: tuple[str, ...] = ()
 
 
 class NotCreatedError(RuntimeError):

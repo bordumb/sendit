@@ -13,7 +13,7 @@ import typer
 
 from ..client import Client, Study
 from ..config import ConfigError
-from . import show
+from . import catalog, show
 
 StudyFile = Annotated[Path, typer.Argument(help="Study file", show_default="study.toml")]
 Yes = Annotated[bool, typer.Option("--yes", "-y", help="Do not ask")]
@@ -141,6 +141,7 @@ def _fix(path: Path, reason: str, approve: str | None, *, yes: bool, json_: bool
             show.say(f"Drafted, not frozen. {who}: {command}")
     if json_:
         show.data(plan)
+    catalog.refresh_index(path.parent)
     return 0
 
 
@@ -192,12 +193,22 @@ def audit(
             show.say(f"FAILED  {text}", "red")
         for key in started["gone"]:
             show.warn(f"{key} could not be checked, because its files were deleted")
+        hw = found.get("hardware") or {}
+        if hw.get("mixed"):
+            show.warn(hw.get("warning") or "Mixed hardware/CUDA stacks within this version")
+        touches = found.get("test_touches")
+        if touches is not None:
+            show.say(
+                f"Test touches: {touches['total']} "
+                f"(own {touches['own']}, lineage {touches['inherited']})"
+            )
         verdict = "Audit passed" if found["passed"] else "Audit did not pass"
         show.say(
             f"{verdict}: {found['covered']} of {found['total']} results checked, "
             f"{found['items']} items, largest difference {found['largest_difference']:g}",
             "bold",
         )
+    catalog.refresh_index(study.parent)
     return 0 if found["passed"] else 1
 
 
@@ -295,6 +306,18 @@ def _exploratory(found: dict[str, Any]) -> None:
         ("Runs", _count(found["runs"]["explore"])),
         ("Other", f"{_count(found['runs']['practice_and_checks'])} in practice and checks"),
     ]
+    if found.get("versions"):
+        latest = found["versions"][-1]
+        lines.append(("Version", f"{latest['version']} ({latest['kind']})"))
+    if touches := found.get("test_touches"):
+        lines.append(
+            ("Test touches", f"{touches['total']} (own {touches['own']}, lineage {touches['inherited']})")
+        )
+    if hw := found.get("hardware"):
+        if hw.get("labels"):
+            lines.append(("Hardware", ", ".join(hw["labels"])))
+        if hw.get("mixed"):
+            show.warn(hw.get("warning") or "Mixed hardware/CUDA stacks within this version")
     show.labelled(lines)
 
 
@@ -328,6 +351,18 @@ def _confirmed(found: dict[str, Any]) -> None:
     if found["audit"]:
         item = found["audit"]
         lines.append(("Audit", f"{item['covered']} of {item['total']} results checked"))
+    if found.get("versions"):
+        latest = found["versions"][-1]
+        lines.append(("Version", f"{latest['version']} ({latest['kind']})"))
+    if touches := found.get("test_touches"):
+        lines.append(
+            ("Test touches", f"{touches['total']} (own {touches['own']}, lineage {touches['inherited']})")
+        )
+    if hw := found.get("hardware"):
+        if hw.get("labels"):
+            lines.append(("Hardware", ", ".join(hw["labels"])))
+        if hw.get("mixed"):
+            show.warn(hw.get("warning") or "Mixed hardware/CUDA stacks within this version")
     frozen = day(found["plan"]["frozen_at"])
     lines.append(("Changes", "" if found["changes"] else f"none since the freeze on {frozen}"))
     show.labelled(lines)

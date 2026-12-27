@@ -30,10 +30,11 @@ from ..ports.hosts import HostSetup
 from ..ports.nodes import AllocationPort
 from ..ports.storage import BlobStorePort
 from . import search, statistics
-from .agent.link import CommandLinks, receive_bytes, send_bytes
+from .agent.link import CommandLinks, receive_file, send_file
 from .api.server import serve
 from .aws.keys import key_source
 from .config import load_settings, load_targets
+from .dotenv import env_fingerprint, load_dotenv, referenced_env_vars
 from .home import Home, HomeBusyError
 from .ledger.sqlite import SqliteLedger
 from .private import PrivateCopies
@@ -102,6 +103,7 @@ class Daemon:
     address: tuple[str, int] = ("127.0.0.1", 0)
     admin_token: str | None = None
     remote: bool = False
+    project: Path | None = None
 
     def start(self) -> None:
         """Take charge of the ledger and start answering.
@@ -110,10 +112,13 @@ class Daemon:
             HomeBusyError: If a coordinator already uses this folder.
         """
         self.home.lock()
+        env_root = self.project or self.home.root.parent
+        load_dotenv(env_root)
+        self._env_root = env_root
         self._stop = threading.Event()
         self._heard_at = time.monotonic()
         self.ended_by = ""
-        self.credentials = Credentials(self.settings.helpers)
+        self.credentials = Credentials(self.settings.helpers, env_root=env_root)
         self.blobs = open_store(self.settings, self.home, self.credentials)
         self.ledger, restored = open_ledger(self.home, self.blobs)
         self._providers: dict[str, AllocationPort] = {}
@@ -134,14 +139,23 @@ class Daemon:
             ledger=self.ledger,
             blobs=self.blobs,
             links=CommandLinks(),
-            relay=(send_bytes, receive_bytes),
+            relay=(send_file, receive_file),
             provider=self.provider,
             vault=MemoryVault(),
             sealed=sealed,
             find_search=search.find,
         )
         owner = f"{self.owner}-{self.home.id[:6]}"
-        self.coordinator = Coordinator(tools, Settings(owner=owner, **self.tuning), epoch=epoch)
+        self.coordinator = Coordinator(
+            tools,
+            Settings(
+                owner=owner,
+                allow_local_cpu=not self.remote,
+                local_python=_local_python(env_root, self.home.root.parent),
+                **self.tuning,
+            ),
+            epoch=epoch,
+        )
         self.service = Service(
             self.coordinator,
             targets=dict(self.targets),
@@ -151,6 +165,7 @@ class Daemon:
             unreachable=self._unreachable,
             find_test=statistics.find,
             about={"remote": self.remote, "ledger": self.home.id},
+            refresh_env=self.refresh_env,
         )
         self.token = self.admin_token or secrets.token_urlsafe(32)
         digest = hashlib.sha256(self.token.encode()).hexdigest()
@@ -158,18 +173,42 @@ class Daemon:
         self.service.grants[digest] = Grant(name=self.owner, role="admin", token=digest)
         self.server: ThreadingHTTPServer = serve(self.service, *self.address, heard=self._heard)
         self.port = self.server.server_port
-        self.home.open_door(
-            url=f"http://127.0.0.1:{self.port}",
-            token=self.token,
-            pid=os.getpid(),
-            settings=fingerprint(self.settings),
-        )
+        self._write_door()
         self._threads = [
             threading.Thread(target=self._loop, name="coordinator", daemon=True),
             threading.Thread(target=self._reap, name="reaper", daemon=True),
         ]
         for thread in self._threads:
             thread.start()
+
+    def _write_door(self) -> None:
+        self.home.open_door(
+            url=f"http://127.0.0.1:{self.port}",
+            token=self.token,
+            pid=os.getpid(),
+            settings=fingerprint(self.settings),
+            env=env_fingerprint(self.settings, start=self._env_root),
+        )
+
+    def refresh_env(self, values: Mapping[str, str]) -> list[str]:
+        """Update allowed provider/store env vars in memory and drop stale provider caches."""
+        allowed = set(referenced_env_vars(self.settings))
+        updated: list[str] = []
+        with self._building:
+            for name, value in values.items():
+                if name not in allowed or not isinstance(value, str):
+                    continue
+                cleaned = value.strip()
+                if cleaned and os.environ.get(name) != cleaned:
+                    os.environ[name] = cleaned
+                    updated.append(name)
+            if updated:
+                # Re-create cloud provider adapters on next use so new keys take effect.
+                for key in [k for k in self._providers if k != "local"]:
+                    del self._providers[key]
+                self._broken.clear()
+                self._write_door()
+        return sorted(updated)
 
     # Providers
 
@@ -305,6 +344,21 @@ class Daemon:
         self.home.unlock()
 
 
+def _local_python(*roots: Path) -> tuple[str, ...]:
+    """Choose the local Python interpreter for free local CPU offload."""
+    candidates: list[Path] = []
+    if venv := os.environ.get("VIRTUAL_ENV"):
+        candidates.append(Path(venv) / "bin/python")
+    for root in roots:
+        candidates.append(root / ".venv/bin/python")
+        if root.parent != root:
+            candidates.append(root.parent / ".venv/bin/python")
+    for path in candidates:
+        if path.is_file():
+            return (str(path),)
+    return (sys.executable,)
+
+
 def fingerprint(settings: SenditSettings) -> str:
     """Return a hash that changes when the settings do."""
     return canonical_digest(settings.model_dump(mode="json"))
@@ -350,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         address=(host, int(port)),
         admin_token=os.environ.pop("SENDIT_ADMIN_TOKEN", None),
         remote=options.setup is not None,
+        project=options.project.resolve() if not options.setup else None,
     )
     try:
         daemon.start()

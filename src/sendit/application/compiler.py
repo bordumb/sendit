@@ -173,13 +173,28 @@ class Compiler:
                 made[(stage.name, None)] = jobs
                 order.extend(jobs)
                 continue
+            seen_by_id: dict[str, Job] = {}
+            seen_keys: set[str] = set()
+            varying = self._varying_stage_params(stage, partitions) if stage.params else ()
             for index, partition in enumerate(partitions):
                 parents = [
                     job for name in stage.parent_stages for job in made.get((name, index), [])
                 ]
-                jobs = self._stage_jobs(stage, partition, parents, selection)
-                made[(stage.name, index)] = jobs
-                order.extend(jobs)
+                jobs = self._stage_jobs(
+                    stage, partition, parents, selection, varying_params=varying
+                )
+                resolved: list[Job] = []
+                for job in jobs:
+                    if existing := seen_by_id.get(job.id):
+                        resolved.append(existing)
+                    else:
+                        if job.key in seen_keys:
+                            job = job.model_copy(update={"key": f"{job.key[:111]}-{job.id[:8]}"})
+                        seen_by_id[job.id] = job
+                        seen_keys.add(job.key)
+                        resolved.append(job)
+                        order.append(job)
+                made[(stage.name, index)] = resolved
         if self._doc.evaluator is not None and self._scoring_data(selection.mode) is not None:
             evaluated = self._doc.evaluated_stage or ""
             for index, partition in enumerate(partitions):
@@ -246,8 +261,24 @@ class Compiler:
                     )
         return found
 
+    @staticmethod
+    def _varying_stage_params(stage: Stage, partitions: Sequence[_Partition]) -> tuple[str, ...]:
+        """Return scoped param names whose values differ across partitions, for readable keys."""
+        varying: list[str] = []
+        for name in stage.params:
+            values = {repr(p.params.get(name)) for p in partitions if name in p.params}
+            if len(values) > 1:
+                varying.append(name)
+        return tuple(varying)
+
     def _stage_jobs(
-        self, stage: Stage, partition: _Partition, parents: Iterable[Job], selection: Selection
+        self,
+        stage: Stage,
+        partition: _Partition,
+        parents: Iterable[Job],
+        selection: Selection,
+        *,
+        varying_params: tuple[str, ...] = (),
     ) -> list[Job]:
         wanted: dict[str, list[str]] = {}
         for source, output in stage.input_refs:
@@ -267,7 +298,25 @@ class Compiler:
             dataset = self._doc.dataset(scoring)
             part = DataPart.INPUTS if dataset.split else DataPart.WHOLE
             data.append(self._data(scoring, part, EVAL_ALIAS, selection.mode))
-        where = "study" if stage.scope == "study" else partition.prefix
+        if stage.scope == "study":
+            where = "study"
+            job_axes: dict[str, Any] = dict(partition.axes)
+            job_params: dict[str, Any] = dict(partition.params)
+            job_arm: str | None = partition.arm
+        elif stage.params:
+            job_params = {k: partition.params[k] for k in stage.params if k in partition.params}
+            job_axes = {}
+            job_arm = None
+            parts = [
+                f"seed-{partition.seed}",
+                *(f"{k}-{job_params[k]}" for k in varying_params if k in job_params),
+            ]
+            where = "-".join(parts)
+        else:
+            where = partition.prefix
+            job_axes = dict(partition.axes)
+            job_params = dict(partition.params)
+            job_arm = partition.arm
         return [
             Job.create(
                 key=f"{where}-{task}",
@@ -275,9 +324,9 @@ class Compiler:
                 task=task,
                 entrypoint=self._doc.study.entrypoint,
                 seed=partition.seed,
-                axes=dict(partition.axes),
-                params=dict(partition.params),
-                arm=partition.arm,
+                axes=job_axes,
+                params=job_params,
+                arm=job_arm,
                 parents=links,
                 datasets=tuple(data),
                 outputs=stage.outputs,

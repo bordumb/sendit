@@ -11,7 +11,7 @@ import os
 import shlex
 import sys
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
 import typer
@@ -28,7 +28,7 @@ from ..client import Client, NotReadyError, Report, Study
 from ..config import ConfigError
 from ..hosts.manage import HostManager, NoCoordinatorError
 from ..secrets import CredentialError
-from . import connect, coordinator, rigor, show
+from . import catalog, connect, coordinator, rigor, show
 from .workspace import Template, add, find_workspace
 
 app = typer.Typer(
@@ -146,36 +146,155 @@ def init(
     for path in made:
         show.say(f"created {path}")
     where = f"cd {folder} && " if folder != Path() else ""
-    show.say(f"Next: {where}sendit run study.toml --practice")
+    show.say(f"Next: {where}sendit run --practice")
 
 
 @app.command()
 def new(
-    name: Annotated[str, typer.Argument(help="Such as slot-vs-lfu, or memory/slot-vs-lfu")],
+    name: Annotated[str, typer.Argument(help="Such as slot-vs-lfu. A number is added in front")],
     template: Annotated[
         Template, typer.Option(help="basic: one small study. compare: rivals, a claim and an audit")
     ] = Template.BASIC,
+    tag: Annotated[
+        list[str] | None,
+        typer.Option("--tag", help="Tag for filtering in `sendit list` (repeatable)"),
+    ] = None,
+    from_: Annotated[
+        str | None,
+        typer.Option("--from", help="Copy setup from an earlier experiment, e.g. 00001_base@v1"),
+    ] = None,
     into: Annotated[
         Path | None, typer.Option("--in", help="Workspace. Default: the nearest experiments/")
     ] = None,
     json_: Json = False,
 ) -> None:
-    """Add an experiment to the experiments/ folder, which is created the first time."""
-    made = add(name, template, (into or find_workspace(Path())).resolve())
+    """Add the next numbered experiment to experiments/, such as 00001_slot-vs-lfu."""
+    workspace = (into or find_workspace(Path())).resolve()
+    made = add(name, template, workspace, tags=tag or (), follows=from_)
+    index_path = catalog.write_index(made.workspace)
+    files = [*made.files, index_path]
     if json_:
         show.data(
             {
                 "study": made.name,
                 "folder": str(made.folder),
                 "workspace": str(made.workspace),
-                "created": [str(path) for path in made.files],
+                "tags": list(made.tags),
+                "follows": made.follows,
+                "index": str(index_path),
+                "created": [str(path) for path in files],
             }
         )
         return
-    for path in made.files:
+    for path in files:
         show.say(f"created {os.path.relpath(path)}")
     where = shlex.quote(os.path.relpath(made.folder))
-    show.say(f"Next: cd {where} && sendit run study.toml --practice")
+    show.say(f"Next: cd {where} && sendit run --practice")
+
+
+@app.command("list")
+def list_experiments(
+    tag: Annotated[str | None, typer.Option("--tag", help="Filter experiments by tag")] = None,
+    into: Annotated[
+        Path | None, typer.Option("--in", help="Workspace. Default: the nearest experiments/")
+    ] = None,
+    json_: Json = False,
+) -> None:
+    """List experiments with versions, kind, status, test touches, results, and refresh INDEX.md."""
+    workspace = (into or find_workspace(Path())).resolve()
+    if workspace.is_dir():
+        catalog.write_index(workspace)
+    rows = catalog.collect_catalog(workspace, tag=tag)
+    if json_:
+        show.data(rows)
+        return
+    if not rows:
+        show.say("No experiments found.")
+        return
+    table_rows = [
+        (
+            row["number"],
+            row["name"],
+            row["version"],
+            row["kind"],
+            row["status"],
+            catalog.format_touches(row["test_touches"]),
+            row["result"] or "-",
+            row["runs"],
+            ", ".join(row["tags"]) if row["tags"] else "-",
+            row["follows"] or "-",
+        )
+        for row in rows
+    ]
+    show.table(
+        ("#", "Name", "Version", "Kind", "Status", "Test Touches", "Result", "Runs", "Tags", "Follows"),
+        table_rows,
+    )
+    for row in rows:
+        if row["hardware_mixed"]:
+            show.warn(f"{row['study']} {row['version']} ran across mixed hardware/CUDA stacks")
+
+
+@app.command()
+def versions(
+    experiment: Annotated[
+        str | None,
+        typer.Argument(help="Experiment name or number. Default: current folder's study.toml"),
+    ] = None,
+    into: Annotated[
+        Path | None, typer.Option("--in", help="Workspace. Default: the nearest experiments/")
+    ] = None,
+    json_: Json = False,
+) -> None:
+    """Show immutable versions (v1, v2, ...) of an experiment with changes, hardware and results."""
+    found = catalog.inspect_versions(experiment, cwd=Path.cwd(), workspace=into)
+    if json_:
+        show.data(found)
+        return
+    touches = found["test_touches"]
+    header: list[tuple[str, str]] = [("Study", found["study"])]
+    if found["follows"]:
+        header.append(("Follows", found["follows"]))
+    if found["tags"]:
+        header.append(("Tags", ", ".join(found["tags"])))
+    header.append(
+        (
+            "Test touches",
+            f"{touches['total']} (own {touches['own']}, lineage {touches['inherited']})",
+        )
+    )
+    show.labelled(header)
+    if not found["versions"]:
+        show.say("No real runs recorded yet (practice runs do not bump versions).")
+        return
+    show.say()
+    rows = []
+    for item in found["versions"]:
+        hw_labels = ", ".join(item["hardware"]["labels"]) or "-"
+        reused = (
+            f"{item['reused_jobs']} ({', '.join(item['reused_from'])})"
+            if item["reused_jobs"] and item["reused_from"]
+            else (str(item["reused_jobs"]) if item["reused_jobs"] else "-")
+        )
+        rows.append(
+            (
+                item["version"],
+                item["kind"],
+                item["status"],
+                ", ".join(item["changed"]),
+                hw_labels,
+                reused,
+                "yes" if item["touched_test"] else "no",
+                item["result"] or "-",
+            )
+        )
+    show.table(
+        ("Version", "Kind", "Status", "Changed", "Hardware", "Reused", "Test", "Result"),
+        rows,
+    )
+    for item in found["versions"]:
+        if item["hardware"]["mixed"]:
+            show.warn(f"{item['version']}: {item['hardware']['warning']}")
 
 
 @app.command()
@@ -254,7 +373,9 @@ def run_command(
         else:
             selection = Selection(mode=mode, seeds=seed_list(seeds), arms=split(arm))
             report = client.plan(loaded, chosen, selection, **options)
-        return launch(client, report, detach=detach, max_usd=max_usd, yes=yes, json_=json_)
+        code = launch(client, report, detach=detach, max_usd=max_usd, yes=yes, json_=json_)
+    catalog.refresh_index(study.parent)
+    return code
 
 
 @app.command()
@@ -385,14 +506,17 @@ def smoke(
     json_: Json = False,
 ) -> int:
     """Run the self-test and one tiny seed on one real machine, and measure it."""
-    from .smoke import advice, plan_smoke
+    from .smoke import advice, plan_smoke, query_alternatives
 
     with Client(study.parent) as client:
-        report = plan_smoke(client, Study.load(study), client.target(target), max_usd)
+        chosen_target = client.target(target)
+        report = plan_smoke(client, Study.load(study), chosen_target, max_usd)
         code = launch(
             client, report, detach=False, max_usd=max_usd, yes=yes, json_=json_, quiet=json_
         )
-        found = advice(client.status(client.newest(report.submission.request_id)))
+        status = client.status(client.newest(report.submission.request_id))
+        alts = query_alternatives(client, status, chosen_target)
+        found = advice(status, alternatives=alts)
     if json_:
         show.data(found)
     else:
@@ -468,6 +592,125 @@ def attach(run: RunName = "", json_: Json = False) -> int:
     """Follow a run from any computer until it ends."""
     with Client() as client:
         return follow(client, client.status(run)["run"], json_=json_)
+
+
+_MAX_CAT_BYTES = 2 * 1024 * 1024
+
+
+def _human_size(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _match_file(items: list[dict[str, Any]], query: str) -> dict[str, Any]:
+    exact = [
+        item
+        for item in items
+        if query in (item["path"], item["output"], PurePosixPath(item["path"]).name)
+    ]
+    if not exact:
+        known = ", ".join(sorted({item["path"] for item in items})[:10]) or "none"
+        raise ConfigError(f"no saved file matching {query!r}. Available: {known}")
+    if len(exact) > 1:
+        choices = ", ".join(f"{item['job']}:{item['path']}" for item in exact[:6])
+        raise ConfigError(
+            f"{query!r} matches {len(exact)} files ({choices}). Narrow with --job or full path"
+        )
+    return exact[0]
+
+
+def _safe_relative(path: str) -> PurePosixPath:
+    rel = PurePosixPath(path)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise ConfigError(f"unsafe file path {path!r}")
+    return rel
+
+
+@app.command()
+def files(
+    run: RunName = "",
+    job: Annotated[str | None, typer.Option("--job", "-j", help="Only this job key or ID prefix")] = None,
+    cat: Annotated[
+        str | None,
+        typer.Option("--cat", help="Print one saved file to stdout (by output name or path)"),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="Copy matching saved files into this folder"),
+    ] = None,
+    json_: Json = False,
+) -> None:
+    """Inspect or copy a run's saved job outputs, records and checkpoints (read-only)."""
+    if cat is not None and out is not None:
+        raise ConfigError("choose either --cat or --out")
+    with Client() as client:
+        found = client.call("files", run=run, job=job)
+        items: list[dict[str, Any]] = found["files"]
+        if cat is not None:
+            chosen = _match_file(items, cat)
+            if not chosen["stored"]:
+                raise ConfigError(f"{chosen['path']} is no longer in the store (files were deleted)")
+            if chosen["size"] > _MAX_CAT_BYTES:
+                raise ConfigError(
+                    f"{chosen['path']} is {_human_size(chosen['size'])}, too large for --cat. "
+                    "Copy it to disk with --out DIR"
+                )
+            raw = client.connection.files.read(chosen["sha256"])
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ConfigError(
+                    f"{chosen['path']} is binary data. Copy it to disk with --out DIR"
+                ) from exc
+            if json_:
+                show.data({**chosen, "content": text})
+            else:
+                sys.stdout.write(text)
+                if text and not text.endswith("\n"):
+                    sys.stdout.write("\n")
+            return
+        if out is not None:
+            dest_root = out.resolve()
+            dest_root.mkdir(parents=True, exist_ok=True)
+            copied: list[str] = []
+            jobs_seen = {item["job"] for item in items}
+            for item in items:
+                if not item["stored"]:
+                    continue
+                rel = _safe_relative(item["path"])
+                target = (
+                    dest_root / rel
+                    if len(jobs_seen) == 1
+                    else dest_root / _safe_relative(item["job"]) / rel
+                )
+                client.connection.files.fetch(item["sha256"], target)
+                copied.append(str(target))
+            if json_:
+                show.data({"run": found["run"], "out": str(dest_root), "copied": copied})
+            else:
+                show.say(f"Copied {len(copied)} files of {found['run']} to {out}")
+            return
+    if json_:
+        show.data(found)
+        return
+    if not items:
+        show.say(f"{found['run']}: no saved files yet.")
+        return
+    rows = [
+        (
+            item["job"],
+            item["output"],
+            item["path"],
+            item["kind"],
+            _human_size(item["size"]),
+            item["sha256"][:12] + ("" if item["stored"] else " (deleted)"),
+        )
+        for item in items
+    ]
+    show.table(("Job", "Output", "Path", "Kind", "Size", "SHA-256"), rows)
 
 
 # Stopping

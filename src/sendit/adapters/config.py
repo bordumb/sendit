@@ -16,6 +16,7 @@ from ..application.operations import explain
 from ..domain.settings import SenditSettings
 from ..domain.study import StudyDocument
 from ..domain.target import Target
+from .dotenv import load_dotenv
 from .secrets import check_reference, owner_name
 
 FILE = "sendit.toml"
@@ -88,10 +89,15 @@ def find_project(start: Path) -> Path:
 def load_settings(start: Path) -> Settings:
     """Read the user's settings, then let the project's file replace whole tables.
 
+    Also populates missing environment variables from `.env` files up to the repository root
+    without overriding variables already set in the process environment.
+
     Raises:
         ConfigError: If a file is wrong, or holds a credential instead of a reference.
     """
-    project = find_project(start.resolve())
+    resolved = start.resolve()
+    load_dotenv(resolved)
+    project = find_project(resolved)
     base = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
     merged: dict[str, Any] = {}
     for path in (base / "sendit" / FILE, project / FILE):

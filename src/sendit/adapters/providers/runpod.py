@@ -5,8 +5,10 @@ Facts about the API are in `docs/provider-apis.md`.
 
 from __future__ import annotations
 
+import math
 import os
 import re
+import threading
 import tomllib
 import uuid
 from collections.abc import Sequence
@@ -29,6 +31,7 @@ from ...ports.nodes import (
     Protections,
 )
 from ..agent.remote import AgentStart, Installer, Reach, make_key, ssh_reach
+from ..dotenv import read_dotenv
 from ..http import ApiError, JsonApi
 from ..secrets import CredentialError
 from .common import hard_stop_seconds
@@ -119,18 +122,27 @@ class RunpodProvider:
             for cloud in options.cloud:
                 query = {"include": "AVAILABILITY", "product": "POD", "count": gpus, "cloud": cloud}
                 path = f"/catalog/gpus/{quote(self._gpu_id(target, options), safe='')}"
-                data = self._api.call("GET", path, query=query) or {}
+                data = self._api.call("GET", path, query=query)
+                if not isinstance(data, dict):
+                    data = {}
                 price = (data.get("price") or {}).get(cloud.lower())
                 largest = (data.get("maxCount") or {}).get(cloud.lower())
                 stock = str(data.get("availability", "unknown")).lower()
                 if largest is not None and gpus > largest:
                     stock = "none"
+                raw_cuda = data.get("cudaVersions") or data.get("supportedCudaVersions") or ()
+                cuda_versions = tuple(
+                    str(v).strip()
+                    for v in (raw_cuda if isinstance(raw_cuda, list | tuple) else ())
+                    if str(v).strip()
+                )
                 found.append(
                     Offer(
                         gpus=gpus,
                         hourly_usd=None if price is None else price * gpus,
                         stock=stock,
                         detail=cloud.lower(),
+                        cuda_versions=cuda_versions,
                     )
                 )
         return tuple(found)
@@ -149,6 +161,7 @@ class RunpodProvider:
             self._installer.expect(name, start)
         refused: dict[str, str] = {}
         sold_out: dict[str, str] = {}
+        lock = threading.Lock()
 
         def create(name: str) -> None:
             try:
@@ -156,7 +169,8 @@ class RunpodProvider:
             except ApiError as exc:
                 # 409 is the account's own GPU limit, which frees up like stock does.
                 full = exc.status == 409 or _sold_out(exc)
-                (sold_out if full else refused)[name] = exc.detail
+                with lock:
+                    (sold_out if full else refused)[name] = exc.detail
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(create, [name for name in request.names if name not in there]))
@@ -224,9 +238,18 @@ class RunpodProvider:
         if pod["status"] != "RUNNING":
             return report
         # Lists leave out how to connect, so each running pod is fetched on its own.
-        full = self._api.call("GET", f"/pods/{pod['id']}")
+        try:
+            full = self._api.call("GET", f"/pods/{pod['id']}")
+        except ApiError as exc:
+            if exc.status == 404:
+                return report.model_copy(
+                    update={"state": NodeState.GONE, "detail": "Runpod says pod is gone"}
+                )
+            raise
+        if not isinstance(full, dict):
+            return report.model_copy(update={"detail": "waiting for pod details"})
         direct = (full.get("ssh") or {}).get("direct")
-        if not direct:
+        if not isinstance(direct, dict) or not direct.get("host") or not direct.get("port"):
             return report.model_copy(update={"detail": "waiting for its SSH address"})
         private = (full.get("globalNetworking") or {}).get("ip")
         report = report.model_copy(update={"address": private or direct["host"]})
@@ -267,6 +290,8 @@ class RunpodProvider:
         cursor = None
         while True:
             page = self._api.call("GET", "/pods", query={"limit": 100, "cursor": cursor})
+            if not isinstance(page, dict) or not isinstance(page.get("pods"), list):
+                raise ApiError(0, "unexpected /pods response from Runpod")
             pods += page["pods"]
             cursor = (page.get("pagination") or {}).get("nextCursor")
             if not cursor:
@@ -294,27 +319,38 @@ def _alive(pod: dict[str, Any]) -> bool:
 
 
 def _report(pod: dict[str, Any]) -> NodeReport:
-    failed = pod["status"] in ("ERROR", "EXITED")
+    status = str(pod.get("status") or "UNKNOWN")
+    failed = status in ("ERROR", "EXITED")
+    cost = pod.get("cost")
+    hourly = (
+        float(cost)
+        if isinstance(cost, int | float) and not isinstance(cost, bool) and math.isfinite(cost)
+        else None
+    )
     return NodeReport(
         name=pod["name"],
         state=NodeState.FAILED if failed else NodeState.PENDING,
-        hourly_usd=pod.get("cost"),
-        reference=pod["id"],
-        detail=f"Runpod says {pod['status'].lower()}",
+        hourly_usd=hourly,
+        reference=str(pod.get("id") or ""),
+        detail=f"Runpod says {status.lower()}",
     )
 
 
-def find_key() -> str:
-    """Find the key where Runpod's own tools keep it.
+def find_key(start: Path | None = None) -> str:
+    """Find the key in the environment, `.env`, or where Runpod's own tools keep it.
 
     Raises:
         CredentialError: If there is none.
     """
     if key := os.environ.get("RUNPOD_API_KEY"):
         return key.strip()
+    if key := read_dotenv(start or Path.cwd()).get("RUNPOD_API_KEY"):
+        return key.strip()
     path = Path.home() / ".runpod/config.toml"
     if path.is_file():
         found = tomllib.loads(path.read_text()).get("apikey")
         if isinstance(found, str) and found:
             return found
-    raise CredentialError("no Runpod key was found. Set RUNPOD_API_KEY or run: runpodctl config")
+    raise CredentialError(
+        "no Runpod key was found. Set RUNPOD_API_KEY, add it to .env, or run: runpodctl config"
+    )

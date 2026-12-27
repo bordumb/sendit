@@ -7,26 +7,29 @@ checked here holds everywhere.
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import ValidationError
 
 from ..domain.access import Grant, Power
+from ..domain.jobs import BlobKind
 from ..domain.ledger import SYSTEM, EntryType
 from ..domain.primitives import tuples
 from ..domain.study import Mode
-from ..domain.target import Target
+from ..domain.target import GPU_MEMORY_GB, Target
 from ..domain.wire import PROTOCOL
 from ..ports.nodes import AllocationPort
 from ..ports.statistics import StatisticsPort
-from .commits import CommitStore
+from .commits import CommitStore, read_tree
 from .coordinator import Coordinator, RefusedError, commit_space
 from .reaper import Reaper, provider_key
 from .searching import trial_table
-from .state import RunState
+from .state import RunState, blob
 from .submission import Submission
 from .views import run_detail, run_summary, visible_text
 
@@ -76,6 +79,7 @@ class Service:
     unreachable: Callable[[], Mapping[str, str]] = dict
     copy: Callable[[], int] | None = None
     find_test: Callable[[str], StatisticsPort] | None = None
+    refresh_env: Callable[[Mapping[str, str]], list[str]] | None = None
     grants: dict[str, Grant] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -403,6 +407,88 @@ def _offers(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     }
 
 
+def _parse_cuda_version(raw: str | None) -> tuple[int, int] | None:
+    if not raw:
+        return None
+    nums = re.findall(r"\d+", str(raw))
+    if not nums:
+        return None
+    major = int(nums[0])
+    minor = int(nums[1]) if len(nums) > 1 else 0
+    return (major, minor)
+
+
+def _cuda_compatible(available: tuple[str, ...], wanted: tuple[int, int] | None) -> bool:
+    if wanted is None or not available:
+        return True
+    parsed = [ver for item in available if (ver := _parse_cuda_version(item)) is not None]
+    return not parsed or any(ver >= wanted for ver in parsed)
+
+
+@operation("gpu_alternatives", Power.READ)
+def _gpu_alternatives(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Find cheaper, currently in-stock GPUs on the same provider that fit a VRAM/CUDA floor."""
+    del who
+    target = Target.parse(args["target"])
+    min_vram_gb = float(args.get("min_vram_gb") or 0.0)
+    max_hourly_usd = args.get("max_hourly_usd")
+    max_hourly = float(max_hourly_usd) if max_hourly_usd is not None else None
+    min_cuda = _parse_cuda_version(args.get("min_cuda") or target.options.get("min_cuda_version"))
+    try:
+        provider = service.coordinator.tools.provider(target)
+        protections = provider.protections(target)
+    except Exception:
+        return {"alternatives": []}
+    if not protections.paid:
+        return {"alternatives": []}
+
+    current_gpu = (target.node.gpu or "").upper()
+    gpu_count = max(1, target.node.gpus or min(target.sizes, default=1))
+    clean_options = {k: v for k, v in target.options.items() if k != "gpu_id"}
+    candidates = [
+        (name, vram)
+        for name, vram in GPU_MEMORY_GB.items()
+        if vram >= min_vram_gb and name.upper() != current_gpu
+    ]
+
+    def probe(item: tuple[str, float]) -> dict[str, Any] | None:
+        gpu_name, vram = item
+        node = target.node.model_copy(update={"gpu": gpu_name, "gpus": gpu_count, "vram_gb": None})
+        candidate = target.model_copy(
+            update={"node": node, "total_gpus": None, "shapes": (), "options": clean_options}
+        )
+        try:
+            offers = provider.offers(candidate)
+        except Exception:
+            return None
+        best: dict[str, Any] | None = None
+        for offer in offers:
+            stock = (offer.stock or "").lower()
+            if stock in ("", "none", "unavailable", "unknown"):
+                continue
+            if offer.hourly_usd is None:
+                continue
+            if max_hourly is not None and offer.hourly_usd >= max_hourly * 0.95:
+                continue
+            if not _cuda_compatible(offer.cuda_versions, min_cuda):
+                continue
+            if best is None or offer.hourly_usd < best["hourly_usd"]:
+                best = {
+                    "gpu": gpu_name,
+                    "vram_gb": vram,
+                    "gpus": offer.gpus,
+                    "hourly_usd": round(offer.hourly_usd, 4),
+                    "stock": stock,
+                    "detail": offer.detail,
+                }
+        return best
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        found = [item for item in pool.map(probe, candidates) if item is not None]
+    found.sort(key=lambda item: (item["hourly_usd"], item["vram_gb"], item["gpu"]))
+    return {"alternatives": found[:5]}
+
+
 @operation("submit", Power.RUN)
 def _submit(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     """Start a run. The same request ID always gives the same run."""
@@ -504,6 +590,127 @@ def _reap(service: Service, who: Grant, args: dict[str, Any]) -> Any:
 def _snapshot(service: Service) -> list[RunState]:
     with service.coordinator.lock:
         return list(service.coordinator.runs.values())
+
+
+@operation("files", Power.READ)
+def _files(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """List saved output files, result records, and checkpoints for a run (read-only)."""
+    del who
+    with service.coordinator.lock:
+        run = service.run(args.get("run", ""))
+        if run_hides(run):
+            raise RefusedError(
+                f"run {run.id} is still going, and its scores and outputs stay hidden until every "
+                "job finishes. Look early with: sendit status --peek"
+            )
+        only_job = find_job(run, args["job"]) if args.get("job") else None
+        states = [
+            state
+            for state in run.jobs.values()
+            if only_job is None or state.job.id == only_job
+        ]
+
+    entries: list[dict[str, Any]] = []
+    for state in states:
+        job_key = state.job.key
+        result = state.result or {}
+        if raw_rec := result.get("record"):
+            rec = blob(raw_rec)
+            entries.append(
+                {
+                    "job": job_key,
+                    "output": "record",
+                    "path": "record.json",
+                    "kind": "record",
+                    "sha256": rec.sha256,
+                    "size": rec.size,
+                    "stored": service.blobs.has(rec.sha256),
+                }
+            )
+        declared_paths = {out.name: out.path for out in state.job.outputs}
+        for out_name, raw_out in sorted((result.get("outputs") or {}).items()):
+            ref = blob(raw_out)
+            out_path = declared_paths.get(out_name, out_name)
+            if ref.kind is BlobKind.TREE:
+                if service.blobs.has(ref.sha256):
+                    for rel_path, item in sorted(read_tree(service.blobs, ref).items()):
+                        entries.append(
+                            {
+                                "job": job_key,
+                                "output": out_name,
+                                "path": f"{out_path}/{rel_path}",
+                                "kind": "file",
+                                "sha256": item.sha256,
+                                "size": item.size,
+                                "stored": service.blobs.has(item.sha256),
+                            }
+                        )
+                else:
+                    entries.append(
+                        {
+                            "job": job_key,
+                            "output": out_name,
+                            "path": out_path,
+                            "kind": "tree",
+                            "sha256": ref.sha256,
+                            "size": ref.size,
+                            "stored": False,
+                        }
+                    )
+            else:
+                entries.append(
+                    {
+                        "job": job_key,
+                        "output": out_name,
+                        "path": out_path,
+                        "kind": "file",
+                        "sha256": ref.sha256,
+                        "size": ref.size,
+                        "stored": service.blobs.has(ref.sha256),
+                    }
+                )
+        if state.checkpoint is not None and (raw_ck := state.checkpoint.get("blob")):
+            ref = blob(raw_ck)
+            step = state.checkpoint.get("step")
+            ck_name = f"checkpoint@{step}" if step is not None else "checkpoint"
+            if ref.kind is BlobKind.TREE and service.blobs.has(ref.sha256):
+                for rel_path, item in sorted(read_tree(service.blobs, ref).items()):
+                    entries.append(
+                        {
+                            "job": job_key,
+                            "output": ck_name,
+                            "path": f"{ck_name}/{rel_path}",
+                            "kind": "checkpoint",
+                            "sha256": item.sha256,
+                            "size": item.size,
+                            "stored": service.blobs.has(item.sha256),
+                        }
+                    )
+            else:
+                entries.append(
+                    {
+                        "job": job_key,
+                        "output": ck_name,
+                        "path": ck_name,
+                        "kind": "checkpoint",
+                        "sha256": ref.sha256,
+                        "size": ref.size,
+                        "stored": service.blobs.has(ref.sha256),
+                    }
+                )
+    return {"run": run.id, "study": run.document.study.name, "files": entries}
+
+
+@operation("refresh_env", Power.ADMIN)
+def _refresh_env(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Refresh allowed provider/store env vars in memory on a local coordinator."""
+    del who
+    if service.refresh_env is None:
+        return {"updated": []}
+    values = args.get("values")
+    if not isinstance(values, dict):
+        raise RefusedError("refresh_env needs a dict of values")
+    return {"updated": service.refresh_env(values)}
 
 
 @operation("stop_if_idle", Power.ADMIN)

@@ -87,7 +87,15 @@ class OrderBuilder:
         ref = run.submission.code.get(digest)
         return None if ref is None else self.source(ref)
 
-    def build(self, run: RunState, state: JobState, place: Assignment, rank: int) -> JobOrder:
+    def build(
+        self,
+        run: RunState,
+        state: JobState,
+        place: Assignment,
+        rank: int,
+        *,
+        python: tuple[str, ...] | None = None,
+    ) -> JobOrder:
         """Build the order for one rank of a job's current attempt."""
         job = state.job
         shape = run.nodes[place.node].shape
@@ -112,7 +120,7 @@ class OrderBuilder:
             arm=job.arm,
             mode=run.mode.value,
             code=self.code(run, job.software.code),
-            python=run.submission.python,
+            python=python or run.submission.python,
             setup=self.setup(run),
             env=job.software.env,
             secret_names=run.document.secrets.names,

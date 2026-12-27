@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -72,7 +73,7 @@ class JsonApi:
             url += "?" + urllib.parse.urlencode(
                 {key: value for key, value in query.items() if value is not None}, doseq=True
             )
-        data = None if body is None else json.dumps(body).encode()
+        data = None if body is None else json.dumps(body, allow_nan=False).encode()
         words = {"Accept": "application/json", "User-Agent": "sendit", **self._headers}
         words |= {"Content-Type": "application/json"} if data is not None else {}
         words |= dict(headers or {})
@@ -85,13 +86,13 @@ class JsonApi:
                 return json.loads(text) if text.strip() else None
             except urllib.error.HTTPError as exc:
                 error = ApiError(exc.code, _detail(exc))
-                wait = exc.headers.get("Retry-After", "")
-            except (OSError, ValueError) as exc:
+                wait = exc.headers.get("Retry-After", "") if exc.headers else ""
+            except (OSError, http.client.HTTPException, ValueError) as exc:
                 reason = getattr(exc, "reason", exc)
                 error, wait = ApiError(0, f"no usable answer from {self._host()}: {reason}"), ""
-            if attempt == tries or not (error.status in (0, 429) or error.status >= 500):
+            if attempt == tries or not (error.status in (0, 408, 429) or error.status >= 500):
                 raise error
-            pause = float(wait) if wait.isdigit() else self._patience * 2**attempt / 2
+            pause = _retry_delay(wait, self._patience * 2**attempt / 2)
             time.sleep(min(pause, 30.0))
         raise AssertionError("unreachable")
 
@@ -99,14 +100,32 @@ class JsonApi:
         return urllib.parse.urlsplit(self.base).netloc
 
 
+def _retry_delay(header: str, default: float) -> float:
+    text = header.strip()
+    if text:
+        try:
+            value = float(text)
+        except ValueError:
+            return default
+        if value >= 0:
+            return value
+    return default
+
+
 def _detail(error: urllib.error.HTTPError) -> str:
-    text = error.read(4000).decode(errors="replace").strip()
+    try:
+        text = error.read(4000).decode(errors="replace").strip()
+    except (OSError, http.client.HTTPException):
+        return str(error.reason or f"HTTP {error.code}")
     try:
         data = json.loads(text)
     except ValueError:
         return text[:300] or str(error.reason)
     if isinstance(data, dict):
         for name in ("detail", "message", "error", "title"):
-            if isinstance(data.get(name), str) and data[name]:
-                return data[name]
+            value = data.get(name)
+            if isinstance(value, str) and value:
+                return value
+            if isinstance(value, dict) and isinstance(value.get("message"), str) and value["message"]:
+                return value["message"]
     return text[:300]
