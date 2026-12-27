@@ -118,6 +118,278 @@ class ClientUIBackend:
         return catalog.inspect_versions(study, cwd=self._start, workspace=self._workspace)
 
 
+def _is_unknown_op(exc: Exception) -> bool:
+    return "does not know the request" in str(exc).lower()
+
+
+def _compat_runs(backend: UIBackend, args: Mapping[str, Any]) -> Any:
+    raw = backend.call("runs", args)
+    if not isinstance(raw, list):
+        return raw
+    study_filter = str(args.get("study") or "").strip().lower()
+    status_filter = str(args.get("status") or "").strip().lower()
+    mode_filter = str(args.get("mode") or "").strip().lower()
+    q_filter = str(args.get("q") or "").strip().lower()
+    filtered = []
+    for run in raw:
+        state_label = "running" if run.get("active") else (run.get("outcome") or "done")
+        if study_filter and str(run.get("study") or "").lower() != study_filter:
+            continue
+        if status_filter and state_label.lower() != status_filter:
+            continue
+        if mode_filter and str(run.get("mode") or "").lower() != mode_filter:
+            continue
+        if (
+            q_filter
+            and q_filter not in str(run.get("run") or "").lower()
+            and q_filter not in str(run.get("study") or "").lower()
+        ):
+            continue
+        filtered.append(run)
+    limit = max(1, min(int(args.get("limit", 20)), 500))
+    offset = max(0, int(args.get("offset", 0)))
+    page = filtered[offset : offset + limit]
+    if args.get("paged"):
+        return {"runs": page, "total": len(filtered), "limit": limit, "offset": offset}
+    return page
+
+
+def _compat_overview(backend: UIBackend, args: Mapping[str, Any]) -> dict[str, Any]:
+    import time as _time
+
+    runs = _compat_runs(backend, {"limit": 50})
+    active_runs = [r for r in runs if r.get("active")]
+    all_jobs: list[dict[str, Any]] = []
+    machines: list[dict[str, Any]] = []
+    alerts: list[dict[str, Any]] = []
+    running_jobs = waiting_jobs = failed_jobs = done_jobs = active_gpus = 0
+    burn_rate = 0.0
+    gpu_utils: list[float] = []
+    for summary in runs[:15]:
+        try:
+            detail = backend.call("status", {"run": summary["run"]})
+        except Exception:
+            continue
+        for m in detail.get("machines") or ():
+            if m.get("status") in ("requested", "ready"):
+                burn_rate += float(m.get("hourly_usd") or 0.0)
+                active_gpus += int(m.get("gpus") or 0)
+                live_m = m.get("live") or {}
+                if isinstance(live_m.get("gpu_percent"), int | float):
+                    gpu_utils.append(float(live_m["gpu_percent"]))
+                machines.append({"run": detail["run"], "study": detail["study"], **m})
+        for job in detail.get("job_list") or ():
+            st = job.get("status")
+            if st == "running":
+                running_jobs += 1
+            elif st == "waiting":
+                waiting_jobs += 1
+            elif st == "failed":
+                failed_jobs += 1
+                alerts.append(
+                    {
+                        "run": detail["run"],
+                        "study": detail["study"],
+                        "job": job["key"],
+                        "stage": job["stage"],
+                        "status": st,
+                        "kind": "failed",
+                        "message": str((job.get("failure") or {}).get("message") or "failed")[:120],
+                    }
+                )
+            elif st == "done":
+                done_jobs += 1
+            all_jobs.append(
+                {
+                    "run": detail["run"],
+                    "study": detail["study"],
+                    "mode": detail["mode"],
+                    "run_active": detail["active"],
+                    "scores_hidden": detail.get("scores_hidden", False),
+                    "has_alert": st == "failed",
+                    "alert_kinds": ["failed"] if st == "failed" else [],
+                    **job,
+                }
+            )
+    limit = max(1, min(int(args.get("limit", 50)), 200))
+    offset = max(0, int(args.get("offset", 0)))
+    return {
+        "now": _time.time(),
+        "kpis": {
+            "active_runs": len(active_runs),
+            "total_runs": len(runs),
+            "running_jobs": running_jobs,
+            "waiting_jobs": waiting_jobs,
+            "failed_jobs": failed_jobs,
+            "done_jobs": done_jobs,
+            "burn_rate_usd_hr": round(burn_rate, 4),
+            "active_gpus": active_gpus,
+            "avg_gpu_percent": round(sum(gpu_utils) / len(gpu_utils), 1) if gpu_utils else None,
+            "alerts_count": len(alerts),
+        },
+        "active_runs": active_runs,
+        "recent_runs": runs[:10],
+        "machines": machines,
+        "alerts": alerts[:100],
+        "jobs": {
+            "total": len(all_jobs),
+            "limit": limit,
+            "offset": offset,
+            "items": all_jobs[offset : offset + limit],
+        },
+    }
+
+
+def _compat_job_detail(backend: UIBackend, args: Mapping[str, Any]) -> dict[str, Any]:
+    run_id = str(args.get("run") or "")
+    job_key = str(args.get("job") or "")
+    detail = backend.call("status", {"run": run_id})
+    matched = next(
+        (j for j in detail.get("job_list") or () if job_key in (j.get("key"), j.get("id"))),
+        None,
+    )
+    if matched is None:
+        raise RefusedError(f"there is no job {job_key!r}")
+    metrics = backend.call("metrics", {"run": run_id, "job": matched["key"], "full": True})
+    hidden = bool(detail.get("scores_hidden"))
+    files: list[dict[str, Any]] = []
+    if not hidden:
+        try:
+            files = backend.call("files", {"run": run_id, "job": matched["key"]}).get("files", [])
+        except Exception:
+            files = []
+    return {
+        "run": detail,
+        "job": {
+            **matched,
+            "task": matched.get("stage", ""),
+            "kind": "work",
+            "timeout": None,
+            "params": {},
+            "axes": {},
+            "datasets": [],
+            "checkpoints": [],
+            "has_metrics_log": False,
+            "events": (matched.get("live") or {}).get("events", []),
+        },
+        "parents": [],
+        "children": [],
+        "node": None,
+        "specs": detail.get("metrics") or {},
+        "series": metrics.get("series", []),
+        "files": files,
+        "files_hidden": hidden,
+    }
+
+
+def _compat_machines(backend: UIBackend, args: Mapping[str, Any]) -> dict[str, Any]:
+    import time as _time
+
+    now = _time.time()
+    runs = _compat_runs(backend, {"limit": 50})
+    items: list[dict[str, Any]] = []
+    active_count = active_gpus = 0
+    total_spent = burn_rate = startup_waste = 0.0
+    for summary in runs[:25]:
+        try:
+            detail = backend.call("status", {"run": summary["run"]})
+        except Exception:
+            continue
+        for m in detail.get("machines") or ():
+            end = now if m.get("released_at") is None else float(m["released_at"])
+            dur = max(0.0, end - float(m.get("requested_at") or now))
+            rate = float(m.get("hourly_usd") or 0.0)
+            spent = 0.0 if m.get("no_stock") else dur / 3600.0 * rate
+            startup_s = float(m.get("boot_seconds") or 0.0) + float(m.get("prepare_seconds") or 0.0)
+            startup_usd = 0.0 if m.get("no_stock") else startup_s / 3600.0 * rate
+            total_spent += spent
+            startup_waste += startup_usd
+            is_active = m.get("status") in ("requested", "ready")
+            if is_active:
+                active_count += 1
+                burn_rate += rate
+                active_gpus += int(m.get("gpus") or 0)
+            if args.get("active_only") and not is_active:
+                continue
+            if args.get("no_stock") and not m.get("no_stock"):
+                continue
+            items.append(
+                {
+                    "run": detail["run"],
+                    "study": detail["study"],
+                    "duration_seconds": round(dur, 1),
+                    "spent_usd": round(spent, 4),
+                    "startup_usd": round(startup_usd, 4),
+                    **m,
+                }
+            )
+    return {
+        "summary": {
+            "active_count": active_count,
+            "total_count": len(items),
+            "total_spent_usd": round(total_spent, 4),
+            "burn_rate_usd_hr": round(burn_rate, 4),
+            "startup_waste_usd": round(startup_waste, 4),
+            "active_gpus": active_gpus,
+            "avg_gpu_percent": None,
+        },
+        "total": len(items),
+        "limit": int(args.get("limit", 100)),
+        "offset": int(args.get("offset", 0)),
+        "items": items,
+    }
+
+
+def _compat_logs(backend: UIBackend, args: Mapping[str, Any]) -> Any:
+    res = backend.call("logs", args)
+    if (args.get("tail") is not None or args.get("offset") is not None) and "log_lines" not in res:
+        flat: list[dict[str, Any]] = []
+        for item in res.get("lines") or ():
+            for line_text in str(item.get("text") or "").splitlines():
+                flat.append(
+                    {
+                        "job": item.get("job", ""),
+                        "attempt": item.get("attempt", 1),
+                        "text": line_text,
+                    }
+                )
+        total = len(flat)
+        tail = max(1, min(int(args.get("tail") or 500), 5000))
+        offset = args.get("offset")
+        start = max(0, min(int(offset), total)) if offset is not None else max(0, total - tail)
+        end = min(total, start + tail) if offset is not None else total
+        res["total_lines"] = total
+        res["start_line"] = start
+        res["end_line"] = end
+        res["has_older"] = start > 0
+        res["has_newer"] = end < total
+        res["truncated_bytes"] = False
+        res["log_lines"] = [
+            {"line": idx, **row} for idx, row in enumerate(flat[start:end], start=start + 1)
+        ]
+    return res
+
+
+def _dispatch_backend_op(backend: UIBackend, op: str, args: Mapping[str, Any]) -> Any:
+    """Dispatch a read-only op with graceful fallback for older running coordinator daemons."""
+    if op == "runs":
+        return _compat_runs(backend, args)
+    if op == "logs":
+        return _compat_logs(backend, args)
+    try:
+        return backend.call(op, args)
+    except (RefusedError, CoordinatorError) as exc:
+        if not _is_unknown_op(exc):
+            raise
+        if op == "overview":
+            return _compat_overview(backend, args)
+        if op == "job_detail":
+            return _compat_job_detail(backend, args)
+        if op == "machines":
+            return _compat_machines(backend, args)
+        raise
+
+
 def _paginate_catalog(workspace: Path, args: Mapping[str, Any]) -> dict[str, Any]:
     rows = catalog.collect_catalog(workspace)
     all_tags = sorted({tag for row in rows for tag in (row.get("tags") or ())})
@@ -481,7 +753,7 @@ class _UIHandler(BaseHTTPRequestHandler):
                 raise _UIError(400, "bad_args", "versions requires 'study'")
             result = self.backend.inspect_versions(study)
         else:
-            result = self.backend.call(op, args)
+            result = _dispatch_backend_op(self.backend, op, args)
         self._send_json(200, {"ok": True, "value": result})
 
 

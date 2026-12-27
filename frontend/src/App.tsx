@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import React, { Component, useCallback, useMemo, useRef, useState } from "react";
 import { Shell, type BreadcrumbItem } from "./components/Shell";
 import type { AutoInterval } from "./hooks/useSnapshot";
 import { DashboardPage, type PageTelemetry } from "./pages/DashboardPage";
@@ -10,6 +10,42 @@ import { RunComparePage } from "./pages/RunComparePage";
 import { RunPage } from "./pages/RunPage";
 import { RunsPage } from "./pages/RunsPage";
 import { RouterProvider, useRouter } from "./router/router";
+
+class PageErrorBoundary extends Component<
+  { resetKey: string; children: React.ReactNode },
+  { message: string | null }
+> {
+  state: { message: string | null } = { message: null };
+
+  static getDerivedStateFromError(error: unknown) {
+    return { message: error instanceof Error ? error.message : String(error) };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.message !== null) {
+      this.setState({ message: null });
+    }
+  }
+
+  render() {
+    if (this.state.message) {
+      return (
+        <div className="mx-auto mt-10 max-w-xl rounded-xl border border-rose-500/40 bg-rose-950/30 p-6 text-sm text-rose-200">
+          <div className="font-semibold">Unable to render this view</div>
+          <p className="mt-1 text-xs text-rose-300/90">{this.state.message}</p>
+          <button
+            type="button"
+            onClick={() => this.setState({ message: null })}
+            className="mt-4 rounded-md border border-rose-400/40 bg-rose-900/40 px-3 py-1.5 text-xs text-rose-100 hover:bg-rose-800/50"
+          >
+            Try again
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function AppShell() {
   const { route } = useRouter();
@@ -115,54 +151,56 @@ function AppShell() {
       onAutoChange={setAutoMs}
       onRefresh={handleRefresh}
     >
-      {route.name === "dashboard" && (
-        <DashboardPage autoMs={autoMs} refreshSignal={refreshSignal} onMeta={onMeta} />
-      )}
-      {route.name === "experiments" && (
-        <ExperimentsPage autoMs={autoMs} refreshSignal={refreshSignal} onMeta={onMeta} />
-      )}
-      {route.name === "experiment" && (
-        <ExperimentDetailPage
-          study={route.study}
-          autoMs={autoMs}
-          refreshSignal={refreshSignal}
-          onMeta={onMeta}
-        />
-      )}
-      {route.name === "runs" && (
-        <RunsPage autoMs={autoMs} refreshSignal={refreshSignal} onMeta={onMeta} />
-      )}
-      {route.name === "run" && (
-        <RunPage
-          runId={route.runId}
-          autoMs={autoMs}
-          refreshSignal={refreshSignal}
-          onMeta={onMeta}
-          onRunLoaded={(s) => rememberStudy(route.runId, s)}
-        />
-      )}
-      {route.name === "compare" && (
-        <RunComparePage
-          runId={route.runId}
-          autoMs={autoMs}
-          refreshSignal={refreshSignal}
-          onMeta={onMeta}
-          onRunLoaded={(s) => rememberStudy(route.runId, s)}
-        />
-      )}
-      {route.name === "job" && (
-        <JobDetailPage
-          runId={route.runId}
-          jobKey={route.jobKey}
-          autoMs={autoMs}
-          refreshSignal={refreshSignal}
-          onMeta={onMeta}
-          onRunLoaded={(s) => rememberStudy(route.runId, s)}
-        />
-      )}
-      {route.name === "machines" && (
-        <MachinesPage autoMs={autoMs} refreshSignal={refreshSignal} onMeta={onMeta} />
-      )}
+      <PageErrorBoundary resetKey={`${route.name}:${refreshSignal}`}>
+        {route.name === "dashboard" && (
+          <DashboardPage autoMs={autoMs} refreshSignal={refreshSignal} onMeta={onMeta} />
+        )}
+        {route.name === "experiments" && (
+          <ExperimentsPage autoMs={autoMs} refreshSignal={refreshSignal} onMeta={onMeta} />
+        )}
+        {route.name === "experiment" && (
+          <ExperimentDetailPage
+            study={route.study}
+            autoMs={autoMs}
+            refreshSignal={refreshSignal}
+            onMeta={onMeta}
+          />
+        )}
+        {route.name === "runs" && (
+          <RunsPage autoMs={autoMs} refreshSignal={refreshSignal} onMeta={onMeta} />
+        )}
+        {route.name === "run" && (
+          <RunPage
+            runId={route.runId}
+            autoMs={autoMs}
+            refreshSignal={refreshSignal}
+            onMeta={onMeta}
+            onRunLoaded={(s) => rememberStudy(route.runId, s)}
+          />
+        )}
+        {route.name === "compare" && (
+          <RunComparePage
+            runId={route.runId}
+            autoMs={autoMs}
+            refreshSignal={refreshSignal}
+            onMeta={onMeta}
+            onRunLoaded={(s) => rememberStudy(route.runId, s)}
+          />
+        )}
+        {route.name === "job" && (
+          <JobDetailPage
+            runId={route.runId}
+            jobKey={route.jobKey}
+            autoMs={autoMs}
+            refreshSignal={refreshSignal}
+            onMeta={onMeta}
+            onRunLoaded={(s) => rememberStudy(route.runId, s)}
+          />
+        )}
+        {route.name === "machines" && (
+          <MachinesPage autoMs={autoMs} refreshSignal={refreshSignal} onMeta={onMeta} />
+        )}
+      </PageErrorBoundary>
     </Shell>
   );
 }

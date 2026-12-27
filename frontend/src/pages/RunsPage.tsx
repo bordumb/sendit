@@ -26,8 +26,8 @@ export function RunsPage({
   const page = Math.max(1, Number(params.get("page") || "1") || 1);
 
   const snap = useSnapshot<PagedRunsResponse>(
-    (signal) =>
-      postOp<PagedRunsResponse>(
+    async (signal) => {
+      const raw = await postOp<PagedRunsResponse | PagedRunsResponse["runs"]>(
         "runs",
         {
           paged: true,
@@ -38,7 +38,17 @@ export function RunsPage({
           offset: (page - 1) * PAGE_SIZE,
         },
         signal
-      ),
+      );
+      if (Array.isArray(raw)) {
+        return { runs: raw, total: raw.length, limit: PAGE_SIZE, offset: 0 };
+      }
+      return {
+        runs: raw?.runs ?? [],
+        total: raw?.total ?? 0,
+        limit: raw?.limit ?? PAGE_SIZE,
+        offset: raw?.offset ?? 0,
+      };
+    },
     [q, mode, status, page],
     { autoMs, refreshSignal }
   );
