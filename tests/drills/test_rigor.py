@@ -38,6 +38,41 @@ def finished(tmp_path_factory):
     found.close()
 
 
+@pytest.fixture(scope="module")
+def audit_lab(tmp_path_factory):
+    """One small confirmed study whose audit module can be amended without re-running confirm."""
+    found = Lab(tmp_path_factory.mktemp("audit") / "lab")
+    found.edit('include = ["lab"]', 'include = ["lab/__init__.py", "lab/method.py", "lab/score.py"]')
+    found.edit(
+        'entrypoint = "lab.audit:audit"',
+        'entrypoint = "lab.audit:audit"\ninclude = ["lab/__init__.py", "lab/audit.py"]',
+    )
+    found.edit("seeds = 6\nrepeat_jobs = 1", "seeds = 2\nrepeat_jobs = 0")
+    found.edit('[[arms]]\nname = "lfu"\nparams = { rule = "lfu" }\n\n', "")
+    found.edit('baselines = ["lfu", "h2o"]', 'baselines = ["h2o"]')
+    found.seal()
+    found.freeze()
+    found.confirm()
+    yield found
+    found.close()
+
+
+def _name_primary(lab: Lab) -> None:
+    """Fix the primary rival so tests that do not exercise tuning can freeze directly."""
+    lab.edit('baselines = ["lfu", "h2o"]', 'baselines = ["lfu", "h2o"]\nprimary = "h2o"')
+
+
+def _shrink_tuning(lab: Lab) -> None:
+    """Use 1 trial x 1 seed when a test does not depend on full tuning curves."""
+    lab.edit("trials_per_arm = 3", "trials_per_arm = 1")
+    lab.edit("seeds = [1, 2, 3]", "seeds = [1]")
+
+
+def _shrink_confirm(lab: Lab) -> None:
+    """Use 2 confirm seeds without repeats when a test does not depend on 6-seed power."""
+    lab.edit("seeds = 6\nrepeat_jobs = 1", "seeds = 2\nrepeat_jobs = 0")
+
+
 def refused(work):
     with pytest.raises(CoordinatorError) as caught:
         work()
@@ -176,7 +211,7 @@ def test_unsealing_is_for_good(lab):
 
 
 def test_editing_the_copy_in_the_repository_changes_nothing(lab):
-    lab.tune()
+    _name_primary(lab)
     lab.seal()
     plan = lab.freeze()
     copy = lab.root / "study.frozen.json"
@@ -187,7 +222,7 @@ def test_editing_the_copy_in_the_repository_changes_nothing(lab):
 
 
 def test_a_changed_setting_stops_the_confirm_run_and_is_shown(lab):
-    lab.tune()
+    _name_primary(lab)
     lab.seal()
     lab.freeze()
     lab.edit("min_effect = 0.05", "min_effect = 0.01")
@@ -200,7 +235,7 @@ def test_a_changed_setting_stops_the_confirm_run_and_is_shown(lab):
 
 
 def test_other_jobs_cannot_be_sent_as_a_confirm_run(lab):
-    lab.tune()
+    _name_primary(lab)
     lab.seal()
     lab.freeze()
     submission = lab.client.plan_confirm(lab.study, LOCAL).submission
@@ -213,7 +248,9 @@ def test_other_jobs_cannot_be_sent_as_a_confirm_run(lab):
 
 
 def test_an_amendment_after_results_is_a_serious_label_beside_the_old_result(lab):
-    lab.tune()
+    _shrink_confirm(lab)
+    lab.edit('[[arms]]\nname = "lfu"\nparams = { rule = "lfu" }\n\n', "")
+    lab.edit('baselines = ["lfu", "h2o"]', 'baselines = ["h2o"]')
     lab.seal()
     first = lab.freeze()
     # Before any result, an amendment keeps the claim's full standing.
@@ -235,7 +272,6 @@ def test_an_amendment_after_results_is_a_serious_label_beside_the_old_result(lab
 
 
 def test_failed_jobs_stay_in_the_report_and_in_the_statistics(lab):
-    lab.tune()
     lab.seal()
     lab.edit(
         "repeat_jobs = 1", "repeat_jobs = 0\nfailure_value = 0.0\nseed_list = [11,12,13,14,15,16]"
@@ -269,11 +305,11 @@ def test_failed_jobs_stay_in_the_report_and_in_the_statistics(lab):
 
 
 def test_without_a_failure_value_a_failed_pair_leaves_the_claim_incomplete(lab):
-    lab.tune()
     lab.seal()
-    lab.edit("repeat_jobs = 1", "seed_list = [11,12,13,14,15,16]")
+    lab.edit("seeds = 6\nrepeat_jobs = 1", "seeds = 2\nrepeat_jobs = 0\nseed_list = [12, 13]")
+    lab.edit('[[arms]]\nname = "lfu"\nparams = { rule = "lfu" }\n\n', "")
     lab.edit('params = { rule = "h2o" }', 'params = { rule = "h2o", crash_on = 13 }')
-    lab.edit('baselines = ["lfu", "h2o"]', 'baselines = ["lfu", "h2o"]\nprimary = "h2o"')
+    lab.edit('baselines = ["lfu", "h2o"]', 'baselines = ["h2o"]')
     lab.freeze()
     lab.confirm()
     assert lab.report()["claims"][0]["answer"] == "Incomplete"
@@ -310,32 +346,40 @@ def test_an_edited_ledger_fails_verification(lab):
 
 
 def test_scores_stay_hidden_until_the_end_unless_someone_peeks(lab):
-    lab.tune()
+    _name_primary(lab)
+    _shrink_confirm(lab)
     lab.seal()
+    gate = lab.root / "release.flag"
     lab.edit("params, rng =", 'print("accuracy is great")\n    params, rng =', "src/lab/method.py")
-    lab.edit("import json, random", "import json, random, time", "src/lab/method.py")
+    lab.edit("import json, random", "import json, os, random, time", "src/lab/method.py")
     lab.edit(
         'with open("predictions.json"',
-        'time.sleep(2 if ctx["mode"] == "confirm" and ctx["arm"] == "h2o" else 0)\n'
+        'if ctx["mode"] == "confirm" and ctx["arm"] == "h2o":\n'
+        '        end = time.monotonic() + 30\n'
+        f'        while not os.path.exists({str(gate)!r}) and time.monotonic() < end:\n'
+        '            time.sleep(0.02)\n'
         '    with open("predictions.json"',
         "src/lab/method.py",
     )
     lab.freeze()
     run = lab.client.submit(lab.client.plan_confirm(lab.study, LOCAL).submission)
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        status = lab.client.status(run)
-        if any(j["stage"] == "score" and j["status"] == "done" for j in status["job_list"]):
-            break
-        time.sleep(0.05)
-    assert status["active"] and status["scores_hidden"]
-    assert all("accuracy" not in job["values"] for job in status["job_list"])
-    told = json.dumps(lab.client.call("entries", run=run))
-    assert '"accuracy":' not in told.replace('"accuracy": "', "")
-    assert "accuracy is great" not in json.dumps(lab.client.call("logs", run=run))
-    assert "still going" in str(refused(lab.report))
-    lab.client.call("peek", run=run)
-    assert any("accuracy" in job["values"] for job in lab.client.status(run)["job_list"])
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            status = lab.client.status(run)
+            if any(j["stage"] == "score" and j["status"] == "done" for j in status["job_list"]):
+                break
+            time.sleep(0.02)
+        assert status["active"] and status["scores_hidden"]
+        assert all("accuracy" not in job["values"] for job in status["job_list"])
+        told = json.dumps(lab.client.call("entries", run=run))
+        assert '"accuracy":' not in told.replace('"accuracy": "', "")
+        assert "accuracy is great" not in json.dumps(lab.client.call("logs", run=run))
+        assert "still going" in str(refused(lab.report))
+        lab.client.call("peek", run=run)
+        assert any("accuracy" in job["values"] for job in lab.client.status(run)["job_list"])
+    finally:
+        gate.write_text("go")
     lab.client.wait(run, timeout=90)
     assert "Looked early" in titles(lab.report(), "caution")
 
@@ -344,6 +388,7 @@ def test_scores_stay_hidden_until_the_end_unless_someone_peeks(lab):
 
 
 def test_tuning_one_arm_by_hand_is_noticed(lab):
+    lab.edit("seeds = [1, 2, 3]", "seeds = [1]")
     lab.tune()
     for lr in (0.12, 0.14, 0.16):
         lab.edit("lr = 0.1\n", f"lr = {lr}\n")
@@ -364,7 +409,6 @@ def test_more_trials_continue_where_tuning_stopped(lab):
 
 
 def test_undeclared_differences_are_listed(lab):
-    lab.tune()
     lab.edit('params = { rule = "lfu" }', 'params = { rule = "lfu", steps = 10 }')
     lab.edit('baselines = ["lfu", "h2o"]', 'baselines = ["lfu", "h2o"]\nprimary = "h2o"')
     lab.seal()
@@ -396,7 +440,7 @@ def test_an_arm_that_looks_at_its_own_name_fails_the_check(lab):
     lab.go(lab.client.plan_checks(lab.study, LOCAL))
     found = {i["name"]: i for i in lab.client.call("check_results", study="memory")}
     assert found["same arm entered twice"]["ok"] is False
-    lab.tune()
+    _name_primary(lab)
     lab.seal()
     plan = lab.client.draft(lab.study)
     assert any(i["title"] == "Code check failed" for i in plan["labels"])
@@ -413,39 +457,36 @@ def test_an_arm_that_looks_at_its_own_name_fails_the_check(lab):
         ('__import__("json") and {"passed": "yes"}', "did not return"),
     ],
 )
-def test_an_audit_that_proves_nothing_fails(tmp_path, answer, reason):
-    lab = Lab(tmp_path / "lab")
+def test_an_audit_that_proves_nothing_fails(audit_lab, answer, reason):
+    (audit_lab.root / "src/lab/audit.py").write_text(f"def audit(ctx):\n    return {answer}\n")
+    audit_lab.freeze(f"audit case: {answer}")
+    found = audit_lab.audit()
+    assert not found["passed"] and found["covered"] == 0
+    assert all(reason in text for text in found["failures"]) and found["failures"]
+    assert "Audit failed" in titles(audit_lab.report(), "serious")
+
+
+def test_an_audit_with_a_banned_module_installed_fails(audit_lab):
+    original_study = audit_lab.study_file.read_text()
     try:
-        lab.edit("seeds = 6\nrepeat_jobs = 1", "seeds = 2")
-        lab.edit('baselines = ["lfu", "h2o"]', 'baselines = ["h2o"]')
-        (lab.root / "src/lab/audit.py").write_text(f"def audit(ctx):\n    return {answer}\n")
-        lab.seal()
-        lab.freeze()
-        lab.confirm()
-        found = lab.audit()
-        assert not found["passed"] and found["covered"] == 0
-        assert all(reason in text for text in found["failures"]) and found["failures"]
-        assert "Audit failed" in titles(lab.report(), "serious")
+        (audit_lab.root / "src/lab/audit.py").write_text(
+            'def audit(ctx):\n    return {"passed": True, "checked": 1, "largest_difference": 0.0}\n'
+        )
+        # A standard module stands in for a framework that somebody left installed.
+        audit_lab.edit('audit:audit"', 'audit:audit"\nforbidden_modules = ["colorsys"]')
+        audit_lab.freeze("audit banned module")
+        found = audit_lab.audit()
+        assert not found["passed"] and "colorsys installed" in found["failures"][0]
     finally:
-        lab.close()
-
-
-def test_an_audit_with_a_banned_module_installed_fails(lab):
-    lab.edit("seeds = 6\nrepeat_jobs = 1", "seeds = 2")
-    lab.edit('baselines = ["lfu", "h2o"]', 'baselines = ["h2o"]')
-    # A standard module stands in for a framework that somebody left installed.
-    lab.edit('audit:audit"', 'audit:audit"\nforbidden_modules = ["colorsys"]')
-    lab.seal()
-    lab.freeze()
-    lab.confirm()
-    found = lab.audit()
-    assert not found["passed"] and "colorsys installed" in found["failures"][0]
+        audit_lab.study_file.write_text(original_study)
 
 
 # Agents
 
 
 def test_an_agent_can_do_a_whole_study_except_approve(lab):
+    _shrink_tuning(lab)
+    _shrink_confirm(lab)
     agent = lab.connect("robot", kind="agent")
     study = lab.study
     lab.go(agent.plan_tuning(study, LOCAL), agent)
@@ -469,15 +510,15 @@ def test_an_agent_can_do_a_whole_study_except_approve(lab):
 
 
 def test_an_agent_with_extra_rights_is_named_in_the_report(lab):
+    _name_primary(lab)
     agent = lab.connect("robot", kind="agent", extra=("approve", "seal"))
-    lab.tune()
     agent.seal(lab.study, "exam")
     agent.approve(lab.study, agent.draft(lab.study)["id"])
     assert "An AI agent approved the plan" in titles(lab.report(), "note")
 
 
 def test_replies_sit_beside_labels(lab):
-    lab.tune()
+    _name_primary(lab)
     lab.seal()
     lab.freeze()
     lab.client.call("reply", study="memory", label="not-audited", text="coming on Friday")

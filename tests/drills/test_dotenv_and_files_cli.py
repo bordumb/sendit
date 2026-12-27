@@ -77,13 +77,18 @@ def test_stale_local_daemon_refreshes_env_from_repo_dotenv_without_leaking_secre
 
     # 4) Busy daemon: while an active run is executing, changing repo/.env refreshes
     #    the daemon in-place WITHOUT killing the active run or changing its PID.
+    gate = folder / "release.flag"
     runner_py = folder / "src/env_check/runner.py"
     runner_py.write_text(
         runner_py.read_text()
-        .replace("import random\n", "import random\nimport time\n")
+        .replace("import random\n", "import os\nimport random\nimport time\n")
         .replace(
             'ctx["log"]({"loss": loss}, step=step)',
-            'time.sleep(0.4)\n        ctx["log"]({"loss": loss}, step=step)',
+            'if step == 0:\n'
+            '            end = time.monotonic() + 30\n'
+            f'            while not os.path.exists({str(gate)!r}) and time.monotonic() < end:\n'
+            '                time.sleep(0.02)\n'
+            '        ctx["log"]({"loss": loss}, step=step)',
         )
     )
     code, started = ask(capsys, "run", "--practice", "--detach")
@@ -95,20 +100,24 @@ def test_stale_local_daemon_refreshes_env_from_repo_dotenv_without_leaking_secre
     (repo / ".env").write_text(f"RUNPOD_API_KEY={secret2}\n")
     monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
 
-    with Client(folder) as client:
-        # Trigger connection: must keep the SAME daemon PID (didn't kill the active run)
-        # AND refresh door["env"] in-place from the updated repo/.env.
-        assert client.connection.hello["api"] == 1
-        third_door = home.read_door()
-        assert third_door is not None
-        assert third_door["pid"] == busy_pid
-        assert third_door["env"] != second_door["env"]
-        # Direct refresh_env also rejects non-provider keys cleanly.
-        secret3 = "rp_rotated_again_445566"
-        updated = client.call("refresh_env", values={"RUNPOD_API_KEY": secret3, "IGNORED": "x"})
-        assert updated == {"updated": ["RUNPOD_API_KEY"]}
-        finished = client.wait(busy_run_id, timeout=60)
-        assert finished["outcome"] == "done"
+    try:
+        with Client(folder) as client:
+            # Trigger connection: must keep the SAME daemon PID (didn't kill the active run)
+            # AND refresh door["env"] in-place from the updated repo/.env.
+            assert client.connection.hello["api"] == 1
+            third_door = home.read_door()
+            assert third_door is not None
+            assert third_door["pid"] == busy_pid
+            assert third_door["env"] != second_door["env"]
+            # Direct refresh_env also rejects non-provider keys cleanly.
+            secret3 = "rp_rotated_again_445566"
+            updated = client.call("refresh_env", values={"RUNPOD_API_KEY": secret3, "IGNORED": "x"})
+            assert updated == {"updated": ["RUNPOD_API_KEY"]}
+            gate.write_text("go")
+            finished = client.wait(busy_run_id, timeout=60)
+            assert finished["outcome"] == "done"
+    finally:
+        gate.write_text("go")
 
     # 5) Secret values must NEVER appear anywhere on disk inside `.sendit/`.
     for path in home.root.rglob("*"):
@@ -164,19 +173,32 @@ def test_files_cli_lists_cats_copies_and_enforces_confirm_hiding(
     assert code == 2 and "Available:" in err["error"]["message"]
 
     # 6) Confirm anti-peeking: while a confirm run is active and unpeeked, `sendit files` is refused.
+    study_toml = folder / "study.toml"
+    study_toml.write_text(
+        study_toml.read_text()
+        .replace("steps = 500", "steps = 20")
+        .replace("trials_per_arm = 3", "trials_per_arm = 1")
+        .replace("seeds = [1, 2, 3]", "seeds = [1]")
+        .replace("seeds = 6\nrepeat_jobs = 1", "seeds = 2\nrepeat_jobs = 0")
+    )
     assert run(["data", "seal"]) == 0
     capsys.readouterr()
     assert run(["run", "--tune"]) == 0
     capsys.readouterr()
-    # Slow down one arm slightly so we can observe an active confirm run.
+    # Hold confirm jobs on a gate file so we deterministically observe an active confirm run.
+    gate = folder / "release.flag"
     method_py = folder / "src/inspect_files/method.py"
     method_py.write_text(
         method_py.read_text().replace(
             "import json\n",
-            "import json\nimport time\n",
+            "import json\nimport os\nimport time\n",
         ).replace(
             'with open("predictions.json", "w") as file:',
-            'if ctx["mode"] == "confirm": time.sleep(1.5)\n    with open("predictions.json", "w") as file:',
+            'if ctx["mode"] == "confirm":\n'
+            '        end = time.monotonic() + 30\n'
+            f'        while not os.path.exists({str(gate)!r}) and time.monotonic() < end:\n'
+            '            time.sleep(0.02)\n'
+            '    with open("predictions.json", "w") as file:',
         )
     )
     assert run(["freeze", "--yes"]) == 0
@@ -184,8 +206,11 @@ def test_files_cli_lists_cats_copies_and_enforces_confirm_hiding(
     code, started = ask(capsys, "run", "--confirm", "--detach")
     assert code == 0
     confirm_id = started["run"]
-    code, blocked = ask(capsys, "files", confirm_id)
-    assert code == 3 and "stay hidden" in blocked["error"]["message"]
+    try:
+        code, blocked = ask(capsys, "files", confirm_id)
+        assert code == 3 and "stay hidden" in blocked["error"]["message"]
+    finally:
+        gate.write_text("go")
 
     # Once confirm finishes, `sendit files` works cleanly.
     with Client(folder) as client:

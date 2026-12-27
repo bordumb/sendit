@@ -16,12 +16,18 @@ def run_stage(ctx):
     program = os.path.join(folder, "program-" + str(ctx["params"].get("size", 0)))
     cold = not os.path.exists(program)
     if cold:
-        time.sleep(1.0)
+        time.sleep(ctx["params"].get("compile", 0.65))
         with open(program + ".tmp", "w") as f:
             f.write("compiled")
         os.rename(program + ".tmp", program)
     ctx["log"]({"loss": 1.0}, step=1)
-    time.sleep(ctx["params"].get("train", 0.2))
+    gate = ctx["params"].get("wait_for")
+    if gate:
+        end = time.monotonic() + 20.0
+        while not os.path.exists(gate) and time.monotonic() < end:
+            time.sleep(0.02)
+    else:
+        time.sleep(ctx["params"].get("train", 0.05))
     open("weights.json", "w").write("{}")
     return {"compiled_here": cold, "shared": "/compiled/jax" in folder and "/work/" not in folder}
 """
@@ -62,18 +68,25 @@ def test_six_gpus_compile_once(gpus):
 
 @pytest.mark.parametrize("shared", [True, False], ids=["shared-folder", "over-the-link"])
 def test_the_next_launch_starts_warm(gpus, project, shared):
-    project.edit("bonus = 1", "train = 4.0")
+    gate = project.root / "compiled.saved"
+    project.edit("bonus = 1\n", f'compile = 0.0\nwait_for = "{gate}"\n')
     b = gpus(shared=shared)
-    b.finish(b.submit(seeds=(1,)))
+    first = b.submit(seeds=(1,))
+    try:
+        b.until(lambda: list(b.ledger.entries(types=[EntryType.COMPILED_SAVED])))
+    finally:
+        gate.write_text("ok")
+    b.finish(first)
     saved = list(b.ledger.entries(types=[EntryType.COMPILED_SAVED]))
     assert len(saved) == 1
     b.restart()
-    project.edit("train = 4.0", "train = 0.1")
+    project.edit(f'compile = 0.0\nwait_for = "{gate}"', "compile = 0.0\ntrain = 0.02")
     run = b.finish(b.submit(seeds=(2,)))
     assert results(b, run)["seed-2-train"]["compiled_here"] is False
 
 
 def test_a_first_job_that_crashes_does_not_block_the_rest(gpus, project):
+    project.edit("bonus = 1\n", "compile = 0.15\ntrain = 0.05\n")
     text = COMPILER.replace("    folder =", '    assert ctx["seed"] != 1\n    folder =')
     project.runner.write_text(text)
     b = gpus()
@@ -88,6 +101,7 @@ def results_done(b, run):
 
 
 def test_sharing_can_be_turned_off(gpus, project):
+    project.edit("bonus = 1\n", "compile = 0.0\ntrain = 0.02\n")
     project.edit("resources = { gpus = 1 }", "resources = { gpus = 1 }\nshare_compiled = false")
     b = gpus()
     run = b.finish(b.submit())

@@ -140,6 +140,17 @@ def test_the_comparison_goes_from_practice_to_an_audited_report(repo, capsys, mo
     assert ask(capsys, "new", "mine-vs-rival", "--template", "compare")[0] == 0
     folder = repo / "experiments/00001_mine-vs-rival"
     monkeypatch.chdir(folder)
+    # Keep 6 confirm seeds (for statistical power / "Holds") and all 8 README commands,
+    # but shrink the tuning grid from 54 jobs to 6 so the drill stays fast.
+    study_toml = folder / "study.toml"
+    study_toml.write_text(
+        study_toml.read_text()
+        .replace("steps = 500", "steps = 120")
+        .replace("trials_per_arm = 3", "trials_per_arm = 1")
+        .replace("space = { lr = [0.03, 0.1, 0.3] }", "space = { lr = [0.1] }")
+        .replace("seeds = [1, 2, 3]", "seeds = [1]")
+        .replace("repeat_jobs = 1", "repeat_jobs = 0")
+    )
     readme = (folder / "README.md").read_text()
     steps = [line.split()[1:] for line in readme.splitlines() if line.startswith("sendit ")]
     assert len(steps) == 8
