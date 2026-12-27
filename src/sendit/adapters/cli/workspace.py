@@ -265,8 +265,9 @@ def add(
             _check_version_exists(workspace, source.name, version_num)
     if workspace.is_dir():
         _check_unused(slug, workspace)
-    made = _prepare(workspace)
+    workspace.mkdir(parents=True, exist_ok=True)
     with _alone(workspace):
+        made = _prepare(workspace)
         # Checked again, because somebody else may have added one in the meantime.
         _check_unused(slug, workspace)
         label = f"{_next_number(workspace):05d}_{slug}"
