@@ -235,7 +235,10 @@ impl Agent {
         if self.lease.lock().unwrap().draining {
             return Err("this machine is stopping".into());
         }
-        let handle = Arc::new(Handle::new(order.vram_limit_gb.map(|gb| gb * 1024.0)));
+        let handle = Arc::new(Handle::new(
+            order.vram_limit_gb.map(|gb| gb * 1024.0),
+            order.gpus.clone(),
+        ));
         {
             let mut running = self.running.lock().unwrap();
             if running.contains_key(&name) {
@@ -369,6 +372,13 @@ impl Agent {
                 .iter()
                 .map(|g| json!({ "index": g.index, "used_mib": g.used_mib, "busy": g.busy }))
                 .collect();
+            for handle in self.running.lock().unwrap().values() {
+                let mine = gpus.iter().filter(|gpu| handle.gpus.contains(&gpu.index));
+                let busiest = mine.map(|gpu| gpu.busy).fold(f64::NAN, f64::max);
+                if busiest.is_finite() {
+                    handle.note_gpu_busy(busiest);
+                }
+            }
             if let Some(used) = machine::gpu_use().filter(|used| !used.is_empty()) {
                 let parents = machine::parents();
                 for handle in self.running.lock().unwrap().values() {

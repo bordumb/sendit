@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 from pydantic import Field
 
+from ..domain.placement import NodeShape
 from ..domain.primitives import DomainModel, NodeName
 from ..domain.study import Environment
 from ..domain.target import Target
@@ -63,6 +64,7 @@ class Offer(DomainModel):
     hourly_usd: float | None = None
     stock: str = "unknown"
     detail: str = ""
+    shape: NodeShape | None = None
 
 
 class NotCreatedError(RuntimeError):

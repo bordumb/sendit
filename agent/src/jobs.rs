@@ -72,13 +72,16 @@ pub struct Handle {
     stop: Mutex<Option<Stop>>,
     over_memory: Mutex<Option<String>>,
     peak_gpu_mib: Mutex<f64>,
+    /// Readings of how busy the job's GPUs are: how many, and their sum in percent.
+    gpu_busy: Mutex<(u32, f64)>,
+    pub gpus: Vec<u32>,
     ranks: Mutex<Vec<UnixStream>>,
     vram_limit_mib: Option<f64>,
 }
 
 impl Handle {
-    pub fn new(vram_limit_mib: Option<f64>) -> Self {
-        Self { vram_limit_mib, ..Self::default() }
+    pub fn new(vram_limit_mib: Option<f64>, gpus: Vec<u32>) -> Self {
+        Self { vram_limit_mib, gpus, ..Self::default() }
     }
 
     pub fn stop(&self, stop: Stop) {
@@ -97,6 +100,16 @@ impl Handle {
         for rank in self.ranks.lock().unwrap().iter_mut() {
             let _ = rank.write_all(b"{\"type\":\"checkpoint_due\"}\n");
         }
+    }
+
+    pub fn note_gpu_busy(&self, percent: f64) {
+        let mut busy = self.gpu_busy.lock().unwrap();
+        *busy = (busy.0 + 1, busy.1 + percent);
+    }
+
+    fn mean_busy(&self) -> Option<f64> {
+        let (count, sum) = *self.gpu_busy.lock().unwrap();
+        (count > 0).then(|| sum / f64::from(count))
     }
 
     pub fn note_gpu_use(&self, mib: f64) {
@@ -158,6 +171,7 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
     let usage = json!({
         "seconds": clock::steady() - began,
         "peak_gpu_gb": *handle.peak_gpu_mib.lock().unwrap() / 1024.0,
+        "gpu_percent": handle.mean_busy(),
         "gpus": order.gpus.len(),
         "compile_wait": waited,
     });
