@@ -1,6 +1,6 @@
 # 0001 · `sendit`: launching AI experiments from one laptop to a GPU cluster
 
-- **Status:** Revision 3 (2026-12-27). Built, and tested on one computer against pretend cloud services. §15 lists what has not met a real one
+- **Status:** Revision 3 (2026-12-27). Built except Fly.io, and tested on one computer against pretend cloud services. §15 lists what has not met a real one
 - **Scope:** Launching, running, resuming, recording and tearing down experiments
 - **Next spec:** [0002](0002_scientific_rigor.md) covers scientific rigor: frozen plans, sealed data, tuning budgets, statistics and audits. This spec records the facts 0002 needs (§12)
 - **Languages:** Python for the SDK, CLI and coordinator. Rust for the small program that runs on each machine
