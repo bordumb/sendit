@@ -6,6 +6,8 @@ readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "pydantic>=2.10,<3",
+    "rich>=13.9,<15",
+    "typer>=0.15,<1",
 ]
 
 [project.scripts]
@@ -39,6 +41,8 @@ forbidden = [
     "sendit.adapters",
     "subprocess",
     "asyncio",
+    "typer",
+    "rich",
     "numpy",
     "jax",
     "torch",
@@ -51,6 +55,8 @@ forbidden = [
     "sendit.application",
     "sendit.adapters",
     "subprocess",
+    "typer",
+    "rich",
     "numpy",
     "jax",
     "torch",
@@ -61,6 +67,8 @@ name = "Application core orchestrates strictly through ports without importing c
 importers = ["sendit.application"]
 forbidden = [
     "sendit.adapters",
+    "typer",
+    "rich",
     "numpy",
     "jax",
     "torch",
