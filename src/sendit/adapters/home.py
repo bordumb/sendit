@@ -6,9 +6,11 @@ import fcntl
 import json
 import os
 import secrets
+import subprocess
 from pathlib import Path
 from typing import Any
 
+from .agent.binary import agent_binary
 from .files import create_only, write_atomic
 
 
@@ -48,6 +50,18 @@ class Home:
         path = self.root / "id"
         create_only(path, secrets.token_hex(4).encode())
         return path.read_text().strip()
+
+    def vault_key(self) -> str:
+        """Return the key that protects private files in the store, making it once."""
+        path = self.root / "vault.key"
+        if not path.exists():
+            made = subprocess.run([agent_binary(), "key"], capture_output=True, check=True)
+            create_only(path, made.stdout.strip(), mode=0o600)
+        return path.read_text().strip()
+
+    def set_vault_key(self, key: str) -> None:
+        """Use the key another coordinator of this ledger used."""
+        write_atomic(self.root / "vault.key", key.encode(), mode=0o600)
 
     def adopt(self, name: str) -> None:
         """Take over another ledger's name, before restoring its copy."""

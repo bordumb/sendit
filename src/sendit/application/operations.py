@@ -72,6 +72,7 @@ class Service:
     about: dict[str, Any] = field(default_factory=dict)
     stop: Callable[[str], None] = lambda reason: None
     unreachable: Callable[[], Mapping[str, str]] = dict
+    copy: Callable[[], int] | None = None
     grants: dict[str, Grant] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -472,6 +473,36 @@ def _stop_if_idle(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     if idle:
         service.stop("asked to stop")
     return {"stopping": idle}
+
+
+@operation("hand_over", Power.ADMIN)
+def _hand_over(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Copy everything to the store and stop, so another coordinator can continue."""
+    del who, args
+    if service.copy is None:
+        raise RefusedError(
+            "this coordinator keeps its ledger only on its own disk. Add a [store] to "
+            "sendit.toml, so another one can continue from there"
+        )
+    entries = service.copy()
+    service.stop("another coordinator takes over")
+    return {"entries": entries}
+
+
+@operation("stop", Power.ADMIN)
+def _stop(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Stop this coordinator. Active runs keep it alive unless `force` is set."""
+    del who
+    active = [run.id for run in service.coordinator.runs.values() if run.active]
+    if active and not args.get("force"):
+        raise RefusedError(
+            f"these runs still need a coordinator: {', '.join(active)}. Finish or cancel them "
+            "first, or move the coordinator"
+        )
+    if service.copy is not None:
+        service.copy()
+    service.stop("asked to stop")
+    return {"active": active}
 
 
 # Tokens

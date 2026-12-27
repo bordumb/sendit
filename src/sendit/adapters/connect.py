@@ -18,7 +18,7 @@ from .api.client import (
     RemoteFiles,
     dial_url,
 )
-from .config import ConfigError, Settings
+from .config import Settings
 from .daemon import fingerprint
 from .home import Home
 from .secrets import Credentials
@@ -54,7 +54,9 @@ def connect(settings: Settings) -> Connection:
         token = own_token or credentials.resolve(chosen.credential or "")
         return _open(ApiClient(dial_url(chosen.url), token, chosen.url), local=False)
     if chosen is not None and chosen.host not in (None, "local"):
-        raise ConfigError(f"coordinator host {chosen.host!r} is not available")
+        from .hosts.manage import HostManager
+
+        return _open(HostManager(settings).client(own_token), local=False)
     return _local(settings, own_token)
 
 

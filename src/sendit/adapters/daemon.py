@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -21,10 +21,12 @@ from ..application.coordinator import Coordinator, DeposedError, Settings, Tools
 from ..application.copies import LedgerCopies, read_claims, read_copy
 from ..application.operations import Service
 from ..application.reaper import provider_key
+from ..application.state import NodeStatus
 from ..domain.access import Grant
 from ..domain.primitives import canonical_digest
 from ..domain.settings import SenditSettings
 from ..domain.target import Target
+from ..ports.hosts import HostSetup
 from ..ports.nodes import AllocationPort
 from ..ports.storage import BlobStorePort
 from .agent.link import CommandLinks, receive_bytes, send_bytes
@@ -33,6 +35,7 @@ from .aws.keys import key_source
 from .config import load_settings, load_targets
 from .home import Home, HomeBusyError
 from .ledger.sqlite import SqliteLedger
+from .private import PrivateCopies
 from .providers import registry
 from .secrets import Credentials, MemoryVault, SealedFiles, owner_name
 from .storage.local import LocalBlobStore
@@ -52,13 +55,16 @@ def open_store(settings: SenditSettings, home: Home, credentials: Credentials) -
     return S3BlobStore(store.url, keys, endpoint=store.endpoint, region=store.region)
 
 
-def open_ledger(home: Home, blobs: BlobStorePort) -> SqliteLedger:
-    """Open the ledger, first restoring it when the store has a newer history."""
+def open_ledger(home: Home, blobs: BlobStorePort) -> tuple[SqliteLedger, bool]:
+    """Open the ledger, first restoring it when the store has a newer history.
+
+    Returns the ledger, and whether it came from the store.
+    """
     claims = read_claims(blobs, home.id)
     if home.ledger.exists():
         ledger = SqliteLedger(home.ledger)
         if max(claims, default=0) <= ledger.get_cursor("epoch"):
-            return ledger
+            return ledger, False
         ledger.close()
         # Another coordinator took over since. This history is out of date, but keep it.
         home.ledger.rename(home.ledger.with_name(f"ledger-replaced-{time.time_ns()}.db"))
@@ -69,7 +75,7 @@ def open_ledger(home: Home, blobs: BlobStorePort) -> SqliteLedger:
         entries = read_copy(blobs, home.id)
         ledger.load(entries)
         _log.info("restored %d ledger entries from the store", len(entries))
-    return ledger
+    return ledger, bool(claims)
 
 
 @dataclass
@@ -108,7 +114,7 @@ class Daemon:
         self.ended_by = ""
         self.credentials = Credentials(self.settings.helpers)
         self.blobs = open_store(self.settings, self.home, self.credentials)
-        self.ledger = open_ledger(self.home, self.blobs)
+        self.ledger, restored = open_ledger(self.home, self.blobs)
         self._providers: dict[str, AllocationPort] = {}
         self._building = threading.Lock()
         self._broken: dict[str, str] = {}
@@ -116,6 +122,12 @@ class Daemon:
         self.copies = LedgerCopies(self.home.id, self.ledger, self.blobs)
         epoch = self.ledger.claim_epoch() if own_disk else self.copies.claim()
         self._copying = not own_disk
+        self.private = PrivateCopies(self.home, self.blobs, epoch)
+        if restored:
+            try:
+                self.private.restore()
+            except (OSError, ValueError) as exc:
+                _log.warning("%s", exc)
         sealed = SealedFiles(self.home.keys, self.blobs)
         tools = Tools(
             ledger=self.ledger,
@@ -133,6 +145,7 @@ class Daemon:
             targets=dict(self.targets),
             others=self._configured,
             stop=self.end,
+            copy=self.copy_now if self._copying else None,
             unreachable=self._unreachable,
             about={"remote": self.remote, "ledger": self.home.id},
         )
@@ -198,7 +211,7 @@ class Daemon:
         self._heard_at = time.monotonic()
 
     def _loop(self) -> None:
-        jobs_done = 0
+        saved = -1
         while not self._stop.is_set():
             try:
                 active = self.coordinator.tick()
@@ -214,15 +227,24 @@ class Daemon:
             if self.pace.idle_exit is not None and idle > self.pace.idle_exit:
                 self.end("nothing left to do")
                 return
-            jobs_done = self._keep_copy(jobs_done, active=active)
+            saved = self._keep_copy(saved, active=active)
             self.coordinator.wait(self.pace.poll if active else min(1.0, self.pace.poll))
 
     def _keep_copy(self, before: int, *, active: bool) -> int:
         if not self._copying:
             return before
-        done = sum(
-            1 for run in self.coordinator.runs.values() for s in run.jobs.values() if s.result
-        )
+        try:
+            self.private.copy()
+        except (OSError, ValueError) as exc:
+            _log.warning("could not copy private files to the store: %s", exc)
+        with self.coordinator.lock:
+            runs = list(self.coordinator.runs.values())
+            # Losing any of these would lose a run, a result or a machine that costs money.
+            done = (
+                len(runs)
+                + sum(1 for run in runs for state in run.jobs.values() if state.result)
+                + sum(1 + (n.status is NodeStatus.RELEASED) for r in runs for n in r.nodes.values())
+            )
         if self.copies.due(committed=done != before or not active):
             try:
                 self.copies.copy()
@@ -231,6 +253,12 @@ class Daemon:
                 return before
             return done
         return before
+
+    def copy_now(self) -> int:
+        """Bring the store up to date and return how many entries it holds."""
+        self.private.copy()
+        self.copies.copy()
+        return self.copies.copied
 
     def _reap(self) -> None:
         while not self._stop.wait(self.pace.reap):
@@ -265,8 +293,10 @@ class Daemon:
                 thread.join(timeout=30)
         self.coordinator.close()
         if self._copying and not self.ended_by.startswith("a newer"):
-            with contextlib.suppress(OSError):
-                self.copies.copy()
+            try:
+                self.copy_now()
+            except (OSError, ValueError) as exc:
+                _log.warning("the last copy to the store failed: %s", exc)
         self.ledger.close()
         self.home.door.unlink(missing_ok=True)
         self.home.unlock()
@@ -286,26 +316,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--behind-tls", action="store_true", help="something else encrypts")
     parser.add_argument("--idle-exit", type=float)
     parser.add_argument("--owner")
-    parser.add_argument("--ledger", help="name of the ledger to continue")
+    parser.add_argument("--setup", type=Path, help="what `sendit coordinator up` sent")
+    parser.add_argument("--secrets", type=Path, help="private file of environment variables")
     options = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     host, _, port = options.listen.rpartition(":")
     if host not in ("127.0.0.1", "localhost", "::1") and not options.behind_tls:
         print("refusing to listen on a public address without --behind-tls", file=sys.stderr)
         return 2
-    loaded = load_settings(options.project)
-    home = Home(options.home) if options.home else Home.default(loaded.project)
-    if options.ledger:
-        home.adopt(options.ledger)
+    if options.secrets:
+        os.environ.update(json.loads(options.secrets.read_text()))
+    if options.setup:
+        setup = HostSetup.model_validate_json(options.setup.read_text())
+        home = Home(options.home)
+        home.adopt(setup.ledger)
+        values, owner, targets = setup.settings, setup.owner, setup.targets
+    else:
+        loaded = load_settings(options.project)
+        home = Home(options.home) if options.home else Home.default(loaded.project)
+        values, owner = loaded.values, loaded.owner
+        targets = load_targets(loaded.project / "targets")
+    if key := os.environ.pop("SENDIT_VAULT_KEY", None):
+        home.set_vault_key(key)
     daemon = Daemon(
         home,
-        loaded.values,
-        owner_name(options.owner) if options.owner else loaded.owner,
-        targets=load_targets(options.project / "targets"),
+        values,
+        owner_name(options.owner) if options.owner else owner,
+        targets=targets,
         pace=Pace(idle_exit=options.idle_exit),
         address=(host, int(port)),
         admin_token=os.environ.pop("SENDIT_ADMIN_TOKEN", None),
-        remote=options.behind_tls or bool(options.ledger),
+        remote=options.setup is not None,
     )
     try:
         daemon.start()

@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import sys
 import uuid
-from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -19,11 +18,13 @@ from pydantic import ValidationError
 from ...application.compiler import SealedDataError, Selection
 from ...application.operations import explain
 from ...domain.study import Mode
+from ...ports.hosts import HostError
 from ..api.client import CoordinatorError, CoordinatorUnreachableError
 from ..client import Client, NotReadyError, Report, Study
 from ..config import ConfigError
+from ..hosts.manage import HostManager, NoCoordinatorError
 from ..secrets import CredentialError
-from . import show
+from . import coordinator, show
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -79,6 +80,10 @@ def run(argv: list[str]) -> int:
         return fail("refused", str(exc), 3)
     except CoordinatorError as exc:
         return fail(exc.kind, str(exc), 4 if exc.kind == "unauthorized" else 3)
+    except HostError as exc:
+        return fail("host", str(exc), 4)
+    except PermissionError as exc:
+        return fail("refused", str(exc), 3)
     except (CoordinatorUnreachableError, CredentialError) as exc:
         return fail("unreachable", str(exc), 4)
     except ValidationError as exc:
@@ -200,6 +205,7 @@ def run_command(
     """Start a study, or continue it where it stopped."""
     mode = pick_mode(practice=practice, confirm=confirm)
     with Client(study.parent) as client:
+        need_coordinator(client)
         loaded = Study.load(study)
         chosen = client.target(target)
         options: dict[str, Any] = {"max_usd": max_usd, "request_id": request_id}
@@ -457,9 +463,22 @@ def request() -> str:
     return uuid.uuid4().hex
 
 
-def add(group: typer.Typer, name: str, help_text: str) -> None:
-    """Attach a group of commands."""
-    app.add_typer(group, name=name, help=help_text, no_args_is_help=True)
+def need_coordinator(client: Client) -> None:
+    """Connect, offering to create the coordinator that sendit.toml names if there is none."""
+    try:
+        _ = client.connection
+    except NoCoordinatorError:
+        # Without a terminal, nothing is ever created on its own.
+        if show.Mode.json or not sys.stdin.isatty():
+            raise
+        manager = HostManager(client.settings, say=show.say)
+        coordinator.agree(manager, "Create this coordinator now?", yes=False)
+        manager.up()
 
 
-Command = Callable[..., Any]
+app.add_typer(
+    coordinator.group,
+    name="coordinator",
+    help="Manage the always-on coordinator.",
+    no_args_is_help=True,
+)
