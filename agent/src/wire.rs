@@ -119,6 +119,12 @@ pub struct JobOrder {
     pub ranks: RankPlan,
     #[serde(default)]
     pub deny_network: bool,
+    #[serde(default)]
+    pub share_compiled: bool,
+    #[serde(default)]
+    pub compile_group: Option<String>,
+    #[serde(default)]
+    pub compile_wait: u64,
 }
 
 fn no_launcher() -> String {
@@ -137,6 +143,8 @@ pub struct Preparation {
     pub setup: Option<EnvironmentSetup>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub compiled: Option<BlobSource>,
 }
 
 /// One request line from a coordinator.

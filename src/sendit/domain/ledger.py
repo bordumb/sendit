@@ -52,6 +52,7 @@ class EntryType(StrEnum):
     CHECKS_RUN = "checks_run"
     AUDITED = "audited"
     LABEL_REPLY = "label_reply"
+    COMPILED_SAVED = "compiled_saved"
     FILES_DELETED = "files_deleted"
     REFUSED = "refused"
     TOKEN_CREATED = "token_created"

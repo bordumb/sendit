@@ -2,6 +2,7 @@
 
 use crate::blobs::Blobs;
 use crate::clock;
+use crate::compile::{CompileCache, SETTLED};
 use crate::events::EventLog;
 use crate::jobs::{self, Handle, Stop, short_name};
 use crate::machine;
@@ -37,6 +38,7 @@ pub struct Agent {
     pub dir: PathBuf,
     pub events: Arc<EventLog>,
     pub blobs: Blobs,
+    pub compiled: CompileCache,
     pub building: Mutex<()>,
     pub setting_up: Mutex<()>,
     node: String,
@@ -91,7 +93,9 @@ impl Agent {
         // A restart must never extend a lease that was already running.
         let left =
             saved["ends_wall"].as_f64().map_or(options.lease_seconds, |ends| ends - clock::wall());
+        let compiled = CompileCache::new(options.dir.join("compiled"))?;
         let agent = Arc::new(Self {
+            compiled,
             dir: options.dir,
             events,
             blobs,
@@ -265,6 +269,23 @@ impl Agent {
                 }),
             };
             agent.events.emit("prepared", None, answer);
+        });
+    }
+
+    /// Copy the compiled programs to the store, so later machines can start with them.
+    pub fn save_compiled(self: &Arc<Self>, key: String) {
+        let agent = self.clone();
+        std::thread::spawn(move || {
+            // The request arrives moments after the last program was written.
+            std::thread::sleep(Duration::from_secs_f64(SETTLED + 0.2));
+            let Ok(Some(blob)) =
+                agent.compiled.copy(&agent.blobs, &agent.dir.join(".compiled-copy"))
+            else {
+                return;
+            };
+            if agent.blobs.publish(&blob, ("compiled", 0), &|| agent.expired()).is_ok() {
+                agent.events.emit("compiled_saved", None, json!({ "key": key, "blob": blob }));
+            }
         });
     }
 

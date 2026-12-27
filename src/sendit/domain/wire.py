@@ -112,6 +112,9 @@ class JobOrder(DomainModel):
     launcher: Launcher = Field(default=Launcher.NONE, strict=False)
     ranks: RankPlan = RankPlan()
     deny_network: bool = False
+    share_compiled: bool = False
+    compile_group: Sha256 | None = None
+    compile_wait: int = 0
 
 
 class Preparation(DomainModel):
@@ -123,6 +126,7 @@ class Preparation(DomainModel):
     python: tuple[str, ...] = ()
     setup: EnvironmentSetup | None = None
     env: dict[str, str] = Field(default_factory=dict)
+    compiled: BlobSource | None = None
 
 
 class GpuInfo(DomainModel):

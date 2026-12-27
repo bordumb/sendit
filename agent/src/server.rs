@@ -131,6 +131,7 @@ fn handle(agent: &Arc<Agent>, op: &str, args: Value) -> Result<Value, String> {
         "stop_all" => agent.stop_all(&stop()),
         "release" => agent.release(&text(&args, "job_id"), attempt),
         "renew" => agent.renew(args["seconds"].as_f64().ok_or("renew needs seconds")?),
+        "save_compiled" => agent.save_compiled(text(&args, "key")),
         "secrets" => agent.set_secrets(parse::<BTreeMap<String, String>>(args)?),
         "stored" => agent.blobs.answer(&text(&args, "sha256"), None),
         "upload" => agent.blobs.answer(&text(&args, "sha256"), Some(text(&args, "link"))),

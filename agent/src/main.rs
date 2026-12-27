@@ -3,6 +3,7 @@
 mod agent;
 mod blobs;
 mod clock;
+mod compile;
 mod events;
 mod jobs;
 mod machine;

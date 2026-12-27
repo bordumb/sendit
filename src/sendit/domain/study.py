@@ -174,6 +174,8 @@ class Stage(DomainModel):
     timeout: Seconds = 3600
     checkpoint_every: Seconds | None = None
     launcher: Launcher = Field(default=Launcher.NONE, strict=False)
+    share_compiled: bool = True
+    compile_wait: Seconds = 300
     scope: Literal["partition", "study"] = "partition"
     include: tuple[RelativePath, ...] = ()
 

@@ -3,6 +3,7 @@
 use crate::agent::Agent;
 use crate::blobs::hex;
 use crate::clock;
+use crate::compile::VARIABLES;
 use crate::machine;
 use crate::seal;
 use crate::wire::{BlobSource, EnvironmentSetup, JobOrder, Preparation};
@@ -88,6 +89,10 @@ impl Handle {
         }
     }
 
+    fn stopping(&self) -> Option<Stop> {
+        self.stop.lock().unwrap().clone()
+    }
+
     pub fn ask_for_checkpoint(&self) {
         for rank in self.ranks.lock().unwrap().iter_mut() {
             let _ = rank.write_all(b"{\"type\":\"checkpoint_due\"}\n");
@@ -131,8 +136,19 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
     let job = (order.job_id.as_str(), order.attempt);
     let began = clock::steady();
     let log_path = agent.dir.join("logs").join(format!("{}-{}.log", order.job_id, order.attempt));
+    let mut waited = 0.0;
     let outcome = prepare(agent, order).and_then(|work| {
-        let result = supervise(agent, order, handle, &work, &log_path);
+        let result = wait_for_compiler(agent, order, handle, &mut waited)
+            .and_then(|leads| supervise(agent, order, handle, &work, &log_path, leads));
+        if let Some(group) = &order.compile_group {
+            let name = (order.job_id.clone(), order.attempt);
+            if result.is_ok() {
+                agent.compiled.ready(group, &name);
+            } else {
+                agent.compiled.discard_unfinished();
+            }
+            agent.compiled.leave(group, &name);
+        }
         for path in &work.opened {
             let _ = fs::remove_file(path);
         }
@@ -143,6 +159,7 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
         "seconds": clock::steady() - began,
         "peak_gpu_gb": *handle.peak_gpu_mib.lock().unwrap() / 1024.0,
         "gpus": order.gpus.len(),
+        "compile_wait": waited,
     });
     match outcome {
         Ok((result, outputs)) => {
@@ -168,6 +185,24 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
                 }),
             );
         }
+    }
+}
+
+/// Let one job compile a program while the others that need it wait.
+fn wait_for_compiler(
+    agent: &Agent,
+    order: &JobOrder,
+    handle: &Handle,
+    waited: &mut f64,
+) -> Result<bool, Problem> {
+    let Some(group) = &order.compile_group else { return Ok(false) };
+    let name = (order.job_id.clone(), order.attempt);
+    let limit = order.compile_wait as f64;
+    let turn = agent.compiled.enter(group, &name, limit, &|| handle.stopping().is_some());
+    *waited = turn.waited;
+    match handle.stopping() {
+        Some(stop) => Err(stopped(&stop)),
+        None => Ok(turn.leads),
     }
 }
 
@@ -285,6 +320,18 @@ fn command_for(agent: &Agent, order: &JobOrder, work: &Work, shim: &Path) -> Com
     if let Some(fraction) = order.memory_fraction {
         command.env("XLA_PYTHON_CLIENT_MEM_FRACTION", format!("{fraction:.4}"));
     }
+    if !order.gpus.is_empty() {
+        // Sealed data can end up inside a compiled program, so such jobs keep their own.
+        let folder = if order.share_compiled {
+            agent.compiled.folder.clone()
+        } else {
+            work.folder.join("compiled")
+        };
+        for (variable, name) in VARIABLES {
+            let _ = fs::create_dir_all(folder.join(name));
+            command.env(variable, folder.join(name));
+        }
+    }
     if order.launcher == "jax" {
         let ranks = &order.ranks;
         command.env("JAX_COORDINATOR_ADDRESS", format!("{}:{}", ranks.address, ranks.port));
@@ -342,6 +389,16 @@ struct Watcher<'a> {
 }
 
 impl Watcher<'_> {
+    fn announce_compiled(&self, seconds: f64, before: usize) {
+        let (agent, order) = (self.agent, self.order);
+        let name = (order.job_id.clone(), order.attempt);
+        if order.compile_group.as_ref().is_some_and(|group| agent.compiled.ready(group, &name)) {
+            let added = agent.compiled.look().0.saturating_sub(before);
+            let data = json!({ "seconds": seconds, "new_files": added });
+            agent.events.emit("compiled", Some((&name.0, name.1)), data);
+        }
+    }
+
     fn flush(&mut self, force: bool) {
         let now = clock::steady();
         if !force && now - self.flushed < 0.5 {
@@ -380,6 +437,7 @@ fn supervise(
     handle: &Arc<Handle>,
     work: &Work,
     log_path: &Path,
+    compiles: bool,
 ) -> Outcome {
     let job = (order.job_id.as_str(), order.attempt);
     let local = machine_problem("could not start Python");
@@ -433,7 +491,7 @@ fn supervise(
         std::thread::spawn(move || send_checkpoints(&agent, (&id, attempt), &uploads, &finishing))
     };
     let mut watcher = Watcher { agent, order, logs, metrics: Vec::new(), flushed: clock::steady() };
-    let ended = watch(&mut watcher, handle, &listener, work, pid, &tell, &hear, upload);
+    let ended = watch(&mut watcher, handle, &listener, work, pid, &tell, &hear, upload, compiles);
     kill_all(pid);
     let _ = fs::remove_file(&socket);
     handle.ranks.lock().unwrap().clear();
@@ -459,6 +517,7 @@ fn watch(
     tell: &Sender<Said>,
     hear: &Receiver<Said>,
     upload: Sender<(i64, BlobSource)>,
+    mut compiles: bool,
 ) -> Result<Value, Problem> {
     let order = watcher.order;
     let began = clock::steady();
@@ -468,6 +527,8 @@ fn watch(
     let mut result = None;
     let mut problem: Option<Problem> = None;
     let mut stopping: Option<(f64, f64, Stop)> = None;
+    let programs = if compiles { watcher.agent.compiled.look().0 } else { 0 };
+    let mut looked = began;
     loop {
         if let Ok((stream, _)) = listener.accept() {
             let reader = serve_rank(watcher.agent, stream, &context, handle, tell, &upload);
@@ -478,7 +539,11 @@ fn watch(
         while let Ok(said) = hear.try_recv() {
             match said {
                 Said::Hello => greeted = true,
-                Said::Metric(point) => watcher.metrics.push(point),
+                Said::Metric(point) => {
+                    // The first number means training has begun, so compiling is over.
+                    looked = f64::MIN;
+                    watcher.metrics.push(point);
+                }
                 Said::CheckpointAt(at) => checkpoint_at = at,
                 Said::Result(value) => result = Some(value),
                 Said::Error(error) => {
@@ -488,6 +553,14 @@ fn watch(
             }
         }
         watcher.flush(false);
+        if compiles && clock::steady() - looked > 2.0 {
+            let training = looked == f64::MIN;
+            looked = clock::steady();
+            if training || watcher.agent.compiled.settled(programs) {
+                compiles = false;
+                watcher.announce_compiled(looked - began, programs);
+            }
+        }
         if let Some(text) = handle.over_memory.lock().unwrap().take() {
             return Err(Problem::new("gpu_memory", text));
         }
@@ -883,6 +956,10 @@ impl Agent {
             .transpose()
             .map_err(|error| Problem::new("transfer", error.to_string()))?;
         let python = self.python(plan.setup.as_ref(), &plan.python)?;
+        if let Some(saved) = &plan.compiled {
+            // Only a head start. Without it the first job compiles as usual.
+            let _ = self.compiled.restore(&self.blobs, saved);
+        }
         let mut words = plan.command.clone();
         if words.first().is_some_and(|w| w == "python" || w == "python3") && !python.is_empty() {
             words.splice(0..1, python);

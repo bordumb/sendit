@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
 from typing import Any
 
-from ..domain.jobs import BlobKind, BlobRef, DataPart, DataRef, Job, split_seed
+from ..domain.jobs import BlobKind, BlobRef, DataPart, DataRef, Job, JobKind, split_seed
 from ..domain.placement import Assignment
+from ..domain.primitives import canonical_digest, plain
 from ..domain.study import StudyDocument
 from ..domain.wire import (
     BlobSource,
@@ -55,6 +56,10 @@ class OrderBuilder:
         sources += [order.code] if order.code else []
         sources += [order.setup.archive] if order.setup else []
         sources += [order.resume.blob] if order.resume else []
+        return self.files(sources)
+
+    def files(self, sources: Iterable[BlobSource]) -> tuple[str, ...]:
+        """List the files behind some sources, leaving out any the agent downloads itself."""
         names: list[str] = []
         for item in sources:
             if item.link is not None:
@@ -91,6 +96,7 @@ class OrderBuilder:
         limit = wanted if place.shared else None
         checkpoint = state.checkpoint
         study_wide = self._scope(run.document, job) == "study"
+        group = self._compile_group(run.document, job)
         return JobOrder(
             job_id=job.id,
             key=job.key,
@@ -125,7 +131,33 @@ class OrderBuilder:
             launcher=job.launcher,
             ranks=self._ranks(run, state, rank),
             deny_network=run.target.isolation == "enforced" and job.resources.nodes == 1,
+            share_compiled=group is not None,
+            # Waiting on two machines at once could leave two wide jobs waiting for each other.
+            compile_group=group if job.resources.nodes == 1 else None,
+            compile_wait=self._stage_value(run.document, job, "compile_wait", 300),
         )
+
+    def _compile_group(self, document: StudyDocument, job: Job) -> str | None:
+        """Name the program a job compiles: everything about it except the seed.
+
+        Jobs that hold sealed data share nothing, because values can be compiled into a
+        program. Repeats share nothing, because they exist to test whether a fresh run agrees.
+        """
+        if not job.resources.gpus or job.kind is JobKind.REPEAT:
+            return None
+        if any(data.sealed for data in job.datasets):
+            return None
+        if not self._stage_value(document, job, "share_compiled", True):
+            return None
+        code, task = job.software, (job.entrypoint, job.stage, job.task)
+        about: list[Any] = [code.code, code.env, *task, job.arm, job.params, job.axes]
+        about.append(job.resources.gpus)
+        return canonical_digest(plain(about))
+
+    @staticmethod
+    def _stage_value(document: StudyDocument, job: Job, name: str, default: Any) -> Any:
+        stage = next((s for s in document.stages if s.name == job.stage), None)
+        return default if stage is None else getattr(stage, name)
 
     @staticmethod
     def _scope(document: StudyDocument, job: Job) -> str:

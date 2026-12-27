@@ -387,6 +387,22 @@
           ],
           "default": null
         },
+        "compile_group": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sha256"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "compile_wait": {
+          "default": 0,
+          "title": "Compile Wait",
+          "type": "integer"
+        },
         "datasets": {
           "default": [],
           "items": {
@@ -537,6 +553,11 @@
           ],
           "default": null
         },
+        "share_compiled": {
+          "default": false,
+          "title": "Share Compiled",
+          "type": "boolean"
+        },
         "stage": {
           "$ref": "#/$defs/Name"
         },
@@ -658,6 +679,17 @@
           },
           "title": "Command",
           "type": "array"
+        },
+        "compiled": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlobSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "env": {
           "additionalProperties": {

@@ -16,7 +16,7 @@ from ..domain.failure import Attempt, Decision, FailureKind, decide
 from ..domain.jobs import Commit, Job, Plan
 from ..domain.ledger import SYSTEM, Actor, EntryType
 from ..domain.placement import NodeShape, Running, load_of, place
-from ..domain.primitives import format_duration, plain
+from ..domain.primitives import canonical_digest, format_duration, plain
 from ..domain.shapes import options
 from ..domain.study import Mode, Resources
 from ..domain.target import Lease, Target
@@ -33,6 +33,7 @@ from ..ports.nodes import (
 from ..ports.secrets import SealedDataPort, SecretVault
 from ..ports.storage import BlobStorePort
 from .commits import CommitOutcome, CommitStore
+from .compiled import CompiledPrograms
 from .orders import OrderBuilder
 from .session import NodeSession
 from .state import (
@@ -69,6 +70,7 @@ class Settings:
     start_timeout: float = 1800.0
     release_every: float = 15.0
     stock_retry: float = 30.0
+    copy_programs_every: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -109,12 +111,20 @@ def numbers(value: Any, prefix: str = "", limit: int = 500) -> dict[str, float]:
 class RunKeeper:
     """Looks after one run until it is finished and its machines are gone."""
 
-    def __init__(self, run: RunState, tools: Tools, settings: Settings, epoch: int) -> None:
+    def __init__(
+        self,
+        run: RunState,
+        tools: Tools,
+        settings: Settings,
+        epoch: int,
+        programs: CompiledPrograms,
+    ) -> None:
         """Pick up a run, new or half finished."""
         self.run = run
         self._tools = tools
         self._settings = settings
         self._epoch = epoch
+        self._programs = programs
         self._provider = tools.provider(run.target)
         self._traits = self._provider.protections(run.target)
         self._orders = OrderBuilder(tools.blobs, tools.sealed)
@@ -179,6 +189,8 @@ class RunKeeper:
         self._hear()
         self._watch_nodes(now)
         self._watch_money(now)
+        for key, name in self._programs.due(self._sessions):
+            self._sessions[name].do("save_compiled", {"key": key})
         self._cancel_blocked()
         if not (self.run.draining or self.run.cancelled or self.run.settled):
             self._grow(now)
@@ -325,6 +337,8 @@ class RunKeeper:
         code = next(iter(self.run.submission.code), None)
         source = self._orders.code(self.run, code) if code else None
         setup = self._orders.setup(self.run)
+        saved = self._programs.latest(self._program_key(hello)) if hello.hardware.gpus else None
+        compiled = self._orders.source(saved) if saved else None
         plan = Preparation(
             command=preflight.command if preflight else (),
             timeout=preflight.timeout if preflight else 60,
@@ -332,9 +346,21 @@ class RunKeeper:
             python=self.run.submission.python,
             setup=setup,
             env=self.run.document.environment.env,
+            compiled=compiled,
         )
-        needs = [b.sha256 for b in (source, setup.archive if setup else None) if b and not b.link]
-        session.do("prepare", plan.model_dump(mode="json"), tuple(needs))
+        sources = [b for b in (source, setup.archive if setup else None, compiled) if b]
+        session.do("prepare", plan.model_dump(mode="json"), self._orders.files(sources))
+
+    def _program_key(self, hello: AgentHello) -> str:
+        """Machines with the same GPU, driver and software reuse each other's programs.
+
+        XLA leaves version checks of its tuning results to us, so everything goes in the key.
+        """
+        build, found = self.run.submission.environment, hello.hardware
+        software = [build.key if build else "", *self.run.submission.python]
+        cards = sorted({f"{gpu.model} {gpu.driver}" for gpu in found.gpus})
+        settings = self.run.document.environment.model_dump(mode="json")
+        return canonical_digest([cards, found.arch, software, settings])
 
     def _unfit(self, node: NodeInfo, hello: AgentHello) -> str:
         found = hello.hardware
@@ -739,8 +765,15 @@ class RunKeeper:
         if event.type == "prepared":
             self._prepared(session, event)
             return
+        if event.type == "compiled_saved":
+            ref = self._programs.merge(event.data["key"], blob(event.data["blob"]))
+            data = {"key": event.data["key"], "blob": ref.model_dump(mode="json"), "node": name}
+            self.record(EntryType.COMPILED_SAVED, data)
+            return
         if event.job_id is None or event.attempt is None:
             return
+        if event.type == "compiled" and event.data["new_files"] and session.hello:
+            self._programs.ask(self._program_key(session.hello), name)
         if event.type == "log":
             self._tools.ledger.append_log(
                 self.run.id, event.job_id, event.attempt, event.data["text"]
@@ -1086,8 +1119,11 @@ class Coordinator:
         self._changed = threading.Event()
         tools.ledger.append(EntryType.COORDINATOR_STARTED, {"epoch": epoch})
         self.runs = rebuild(tools.ledger.entries())
+        self._programs = CompiledPrograms(tools.blobs, settings.copy_programs_every)
+        for entry in tools.ledger.entries(types=[EntryType.COMPILED_SAVED]):
+            self._programs.known[entry.data["key"]] = blob(entry.data["blob"])
         self._keepers = {
-            run.id: RunKeeper(run, tools, settings, epoch)
+            run.id: RunKeeper(run, tools, settings, epoch, self._programs)
             for run in self.runs.values()
             if run.active
         }
@@ -1111,7 +1147,7 @@ class Coordinator:
             )
             run = RunState.begin(entry)
             self.runs[run_id] = run
-            keeper = RunKeeper(run, self.tools, self.settings, self.epoch)
+            keeper = RunKeeper(run, self.tools, self.settings, self.epoch, self._programs)
             keeper.reuse()
             self._find_checkpoints(run)
             self._keepers[run_id] = keeper

@@ -60,3 +60,18 @@ Checked against official docs and source on 2026-12-27. Nothing here was run aga
 
 - MLflow: [`runs/create`, `runs/log-batch`, `runs/update`](https://mlflow.org/docs/latest/api_reference/rest-api.html). A retry can duplicate points
 - RFC 3161 timestamps: `openssl ts` with [FreeTSA](https://freetsa.org/index_en.php). Its certificate changed on 2026-03-16
+
+## Compiler caches
+
+Read from docs and source on 2026-12-27 (JAX 0.12.2, PyTorch 2.16.0). Nothing here was run on a real GPU.
+
+| Fact | What we do about it |
+|---|---|
+| JAX has no lock between processes, so processes that start together all compile | One job per program compiles and the others wait |
+| JAX writes cache files in place and never replaces one that exists | Files touched in the last 2 seconds are deleted when a job fails, and are never copied |
+| The JAX key covers the driver, CUDA, GPU name, number of visible GPUs and host CPU name | A mismatch only means compiling again |
+| XLA leaves version checks of saved tuning results to the user | Copies are kept apart by GPU, driver and environment |
+| XLA chooses kernels by timing them, so [two compiles can give slightly different results](https://openxla.org/xla/determinism) | Sharing makes seeds use the same choice. Repeat jobs compile on their own, so real differences still show |
+| PyTorch and Triton write with a temporary file and a rename | Nothing extra needed |
+
+Sources: [JAX compilation cache](https://docs.jax.dev/en/latest/501/compilation-cache.html), [XLA persisted autotuning](https://openxla.org/xla/persisted_autotuning), [torch.compile caching](https://docs.pytorch.org/tutorials/recipes/torch_compile_caching_tutorial.html).
