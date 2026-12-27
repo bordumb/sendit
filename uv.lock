@@ -354,6 +354,12 @@ dependencies = [
 ]
 
 [package.dev-dependencies]
+ci = [
+    { name = "pytest" },
+    { name = "pytest-xdist" },
+    { name = "ruff" },
+    { name = "ty" },
+]
 dev = [
     { name = "deeplint" },
     { name = "pytest" },
@@ -370,6 +376,12 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
+ci = [
+    { name = "pytest", specifier = ">=8.3,<10" },
+    { name = "pytest-xdist", specifier = ">=3.6,<4" },
+    { name = "ruff", specifier = ">=0.14,<1" },
+    { name = "ty", specifier = ">=0.0.76,<1" },
+]
 dev = [
     { name = "deeplint", editable = "../deeplint-base/deeplint-py" },
     { name = "pytest", specifier = ">=8.3,<10" },

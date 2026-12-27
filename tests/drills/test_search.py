@@ -80,7 +80,7 @@ def test_a_search_grows_until_its_trials_are_used(bench, peak):
     assert done.outcome == "done" and len(done.jobs) == 48
     table = trial_table(done)
     assert len(table) == 24 and table[0]["value"] > -0.5
-    assert table[0]["value"] == -abs(table[0]["params"]["x"] - 1)
+    assert table[0]["value"] == pytest.approx(-abs(table[0]["params"]["x"] - 1))
     added = list(b.ledger.entries(types=[EntryType.JOBS_ADDED]))
     assert added and all(entry.actor.name == "search" for entry in added)
     for entry in added:

@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust agent
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test
+
+      - name: Build static Linux musl agent
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Upload Linux agent binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: sendit-agent-x86_64-unknown-linux-musl
+          path: agent/target/x86_64-unknown-linux-musl/release/sendit-agent
+          retention-days: 1
+
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+    needs: rust
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Download Linux agent binary
+        uses: actions/download-artifact@v4
+        with:
+          name: sendit-agent-x86_64-unknown-linux-musl
+          path: src/sendit/adapters/agent/bin
+
+      - name: Place Linux agent binary
+        run: |
+          mv src/sendit/adapters/agent/bin/sendit-agent \
+            src/sendit/adapters/agent/bin/sendit-agent-x86_64-unknown-linux-musl
+          chmod +x src/sendit/adapters/agent/bin/sendit-agent-x86_64-unknown-linux-musl
+
+      - name: Install Python dependencies (CI group, self-contained)
+        run: |
+          uv venv
+          uv pip install --group ci -e .
+
+      - name: Lint (ruff)
+        run: .venv/bin/ruff check src tests
+
+      - name: Type-check (ty)
+        run: .venv/bin/ty check src
+
+      - name: Test (pytest)
+        run: .venv/bin/pytest -n 4

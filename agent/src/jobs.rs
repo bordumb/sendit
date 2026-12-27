@@ -1005,10 +1005,7 @@ impl Agent {
             let complete = shared_env.join(".complete");
             if complete.is_file()
                 && let Ok(marker) = fs::read_to_string(&complete)
-                && setup
-                    .lock_sha256
-                    .as_ref()
-                    .is_none_or(|want| marker.trim() == want.as_str())
+                && setup.lock_sha256.as_ref().is_none_or(|want| marker.trim() == want.as_str())
                 && shared_env.join(&setup.python).is_file()
             {
                 return Ok(vec![shared_env.join(&setup.python).to_string_lossy().into_owned()]);
@@ -1026,10 +1023,11 @@ impl Agent {
         if !ready.exists() {
             let local = machine_problem("could not build the environment");
             let staging = if cache_root.is_some() {
-                target_folder
-                    .parent()
-                    .unwrap_or(&self.dir)
-                    .join(format!("{}.tmp.{}", setup.key, std::process::id()))
+                target_folder.parent().unwrap_or(&self.dir).join(format!(
+                    "{}.tmp.{}",
+                    setup.key,
+                    std::process::id()
+                ))
             } else {
                 target_folder.clone()
             };

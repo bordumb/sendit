@@ -2,6 +2,11 @@
 
 <img src="docs/images/logo.png" alt="sendit logo" width="256" />
 
+[![CI](https://github.com/bordumb/sendit/actions/workflows/ci.yml/badge.svg)](https://github.com/bordumb/sendit/actions/workflows/ci.yml)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
+![Rust agent](https://img.shields.io/badge/agent-rust-orange)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 Launch AI experiments with one command, run them anywhere from your laptop to a multi-GPU cluster, and get results you can defend.
 
 Write your experiment as plain Python and describe it in one short, type-checked study file. `sendit` finds the machines, shares out the work, saves checkpoints, recovers from failures and shuts everything down when it is done. To move from your laptop to your own servers, a rented cloud GPU or a shared cluster, you change the target and leave the experiment alone. When an idea looks promising, the same tool helps you test it properly: it tunes every method equally, fixes the plan before you see results, keeps test data sealed, and reports every run, including the ones that failed.
