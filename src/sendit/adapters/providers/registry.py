@@ -19,6 +19,7 @@ BUILT_IN = {
     "local": "sendit.adapters.providers.registry:local",
     "runpod": "sendit.adapters.providers.registry:runpod",
     "ssh": "sendit.adapters.providers.registry:ssh",
+    "fly": "sendit.adapters.providers.registry:fly",
     "aws": "sendit.adapters.providers.registry:aws",
     "slurm": "sendit.adapters.providers.registry:slurm",
     "kubernetes": "sendit.adapters.providers.registry:kubernetes",
@@ -118,6 +119,13 @@ def _login(context: Context) -> str | None:
         write_atomic(identity, context.secret("").strip().encode() + b"\n", mode=0o600)
         credential = f"file:{identity}"
     return credential
+
+
+def fly(context: Context) -> AllocationPort:
+    """Processor-only machines on Fly.io."""
+    from .fly import FlyProvider
+
+    return FlyProvider(context.secret("env:FLY_API_TOKEN"), context.folder, **context.options)
 
 
 def aws(context: Context) -> AllocationPort:

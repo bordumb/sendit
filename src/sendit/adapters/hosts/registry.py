@@ -17,6 +17,7 @@ GROUP = "sendit.coordinator_hosts"
 # Each entry is "module:function". The function takes a `HostContext`.
 BUILT_IN = {
     "ssh": "sendit.adapters.hosts.ssh:SshHost",
+    "fly": "sendit.adapters.hosts.fly:FlyHost",
 }
 
 

@@ -1,5 +1,9 @@
 """Stands in for `ssh`: each machine is a folder, which its commands see as home."""
 
+import functools
+import os
+import subprocess
+
 SSH = """#!/bin/bash
 # Options come first, then the machine, then the command.
 while [ $# -gt 2 ]; do shift; done
@@ -11,19 +15,17 @@ exec env -i HOME="$home" PATH="{path}" UV_CACHE_DIR="{cache}" TMPDIR="${{TMPDIR:
 """
 
 
-def make_ssh(root, machines, monkeypatch=None):
-    import os
-    import subprocess
+@functools.cache
+def ask_uv(*words):
+    return subprocess.run(["uv", *words], capture_output=True, text=True).stdout.strip()
 
-    def ask(*words):
-        return subprocess.run(["uv", *words], capture_output=True, text=True).stdout.strip()
 
+def make_ssh(root, machines):
     for name in machines:
         (root / name).mkdir(parents=True)
     script = root / "ssh"
-    text = SSH.format(
-        root=root, path=os.environ["PATH"], cache=ask("cache", "dir"), pythons=ask("python", "dir")
-    )
-    script.write_text(text)
+    cache, pythons = ask_uv("cache", "dir"), ask_uv("python", "dir")
+    path = os.environ["PATH"]
+    script.write_text(SSH.format(root=root, path=path, cache=cache, pythons=pythons))
     script.chmod(0o755)
     return script

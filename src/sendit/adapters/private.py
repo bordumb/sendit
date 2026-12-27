@@ -36,7 +36,9 @@ class PrivateCopies:
 
     def _files(self) -> list[Path]:
         found = [self._home.keys, *self._home.providers.rglob("*")]
-        return sorted(p for p in found if p.is_file() and p.stat().st_size <= _LARGEST)
+        return sorted(
+            p for p in found if p.is_file() and p.name != "token" and p.stat().st_size <= _LARGEST
+        )
 
     def copy(self) -> bool:
         """Send a new copy if anything changed since the last one."""
