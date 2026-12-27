@@ -7,6 +7,8 @@ rule, a budget or a permission, 4 the coordinator or a credential could not be r
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import sys
 import uuid
 from pathlib import Path
@@ -27,6 +29,7 @@ from ..config import ConfigError
 from ..hosts.manage import HostManager, NoCoordinatorError
 from ..secrets import CredentialError
 from . import connect, coordinator, rigor, show
+from .workspace import Template, add, find_workspace
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -144,6 +147,35 @@ def init(
         show.say(f"created {path}")
     where = f"cd {folder} && " if folder != Path() else ""
     show.say(f"Next: {where}sendit run study.toml --practice")
+
+
+@app.command()
+def new(
+    name: Annotated[str, typer.Argument(help="Such as slot-vs-lfu, or memory/slot-vs-lfu")],
+    template: Annotated[
+        Template, typer.Option(help="basic: one small study. compare: rivals, a claim and an audit")
+    ] = Template.BASIC,
+    into: Annotated[
+        Path | None, typer.Option("--in", help="Workspace. Default: the nearest experiments/")
+    ] = None,
+    json_: Json = False,
+) -> None:
+    """Add an experiment to the experiments/ folder, which is created the first time."""
+    made = add(name, template, (into or find_workspace(Path())).resolve())
+    if json_:
+        show.data(
+            {
+                "study": made.name,
+                "folder": str(made.folder),
+                "workspace": str(made.workspace),
+                "created": [str(path) for path in made.files],
+            }
+        )
+        return
+    for path in made.files:
+        show.say(f"created {os.path.relpath(path)}")
+    where = shlex.quote(os.path.relpath(made.folder))
+    show.say(f"Next: cd {where} && sendit run study.toml --practice")
 
 
 @app.command()

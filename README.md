@@ -16,6 +16,14 @@ uv run sendit run study.toml
 
 `init` makes a small study that runs as it is. The second command runs it on this computer. Running it again does nothing, because every result is already there.
 
+## Keep many experiments together
+
+```bash
+uv run sendit new slot-vs-lfu
+```
+
+This adds `experiments/slot-vs-lfu/`, with a study that runs and empty `docs/papers`, `docs/notes` and `docs/figures` folders. Every experiment in `experiments/` shares the same machines, history and results. Add `--template compare` to start with a rival, a claim, a scorer and an audit.
+
 ## What it does
 
 - **Survives failures.** Lose a machine and its jobs resume elsewhere from their last checkpoint. Cloud runs can continue with your laptop closed

@@ -598,7 +598,8 @@ The name is written to the ledger **before** the machine is requested. Names loo
 
 | Command | Does |
 |---|---|
-| `init`, `doctor` | Create a study. Check tools and credentials without printing secrets |
+| `new` | Add an experiment to `experiments/`, which shares settings, targets, history and results |
+| `init`, `doctor` | Create a study that stands alone. Check tools and credentials without printing secrets |
 | `plan` | Show jobs, reuse, time, cost and protections. Spends nothing |
 | `smoke` | Run the preflight and a tiny job on one real machine |
 | `run` | Start or resume. `--practice` for the small version, `--detach` to leave |

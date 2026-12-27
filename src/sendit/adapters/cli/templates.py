@@ -1,9 +1,14 @@
-"""The files `sendit init` creates."""
+"""The files `sendit init` and `sendit new` create."""
 
 from __future__ import annotations
 
+import keyword
 import re
+import sys
+from collections.abc import Mapping
 from pathlib import Path
+
+from ..config import FILE
 
 _STUDY = """\
 [study]
@@ -77,7 +82,7 @@ def train(ctx):
     return {"loss": (state["weight"] - 3.0) ** 2}
 '''
 
-_RUNPOD = """\
+RUNPOD = """\
 # Six GPUs in whichever shape is in stock: six small machines, or one big one.
 backend = "runpod"
 total_gpus = 6
@@ -94,25 +99,64 @@ max_hourly_usd_per_gpu = 0.90
 """
 
 
-def create(folder: Path, name: str | None) -> list[Path]:
-    """Write a working study, leaving existing files alone.
+SETTINGS = """\
+# Settings for every study in this folder. Credentials are references, never values.
+
+# Keep a second copy of results and history outside this computer:
+# [store]
+# url = "s3://my-bucket/sendit"
+# credential = "keychain:sendit-store"
+
+# [providers.runpod]
+# credential = "env:RUNPOD_API_KEY"
+"""
+
+
+def slug(text: str) -> str:
+    """Return a name in lowercase words joined by dashes. It may be empty."""
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def package_name(label: str) -> str:
+    """Return a Python package name that hides no built-in module."""
+    name = re.sub(r"^(\d)", r"_\1", label.replace("-", "_"))
+    taken = keyword.iskeyword(name) or name in sys.stdlib_module_names
+    return f"{name}_study" if taken else name
+
+
+def files(name: str, package: str) -> dict[str, str]:
+    """Return the path and text of each file of a small study."""
+    return {
+        "study.toml": _STUDY.format(name=name, package=package),
+        f"src/{package}/__init__.py": "",
+        f"src/{package}/runner.py": _RUNNER,
+    }
+
+
+def write(folder: Path, texts: Mapping[str, str]) -> list[Path]:
+    """Write files, or none of them if one is already there.
 
     Raises:
         FileExistsError: If any of the files is already there.
     """
-    label = re.sub(r"[^a-z0-9]+", "-", (name or folder.resolve().name).lower()).strip("-")
-    label = label or "study"
-    package = re.sub(r"^(\d)", r"_\1", label.replace("-", "_"))
-    files = {
-        "study.toml": _STUDY.format(name=label, package=package),
-        f"src/{package}/__init__.py": "",
-        f"src/{package}/runner.py": _RUNNER,
-        "targets/runpod.toml": _RUNPOD,
-    }
-    paths = {folder / path: text for path, text in files.items()}
+    paths = {folder / path: text for path, text in texts.items()}
     if there := [str(path) for path in paths if path.exists()]:
         raise FileExistsError(f"already there: {', '.join(there)}. Nothing was changed")
     for path, text in paths.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
     return list(paths)
+
+
+def create(folder: Path, name: str | None) -> list[Path]:
+    """Write a working study that stands alone, leaving existing files alone.
+
+    Raises:
+        FileExistsError: If any of the files is already there.
+    """
+    label = slug(name or folder.resolve().name) or "study"
+    texts = {**files(label, package_name(label)), "targets/runpod.toml": RUNPOD}
+    # Without its own settings file, a folder inside a repository would not find its targets.
+    if not (folder / FILE).exists():
+        texts[FILE] = SETTINGS
+    return write(folder, texts)
