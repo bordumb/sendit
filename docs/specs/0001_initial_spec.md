@@ -196,11 +196,13 @@ The coordinator travels as one package archive with the agents inside, so a host
 3. Outgoing HTTPS and SSH
 4. A way in: HTTPS, or an SSH tunnel with no public port
 
-A host adapter has three functions and no scheduling logic. We ship `fly`, `ssh` and `local`. Kubernetes, AWS and others can be added as plugins without changing `sendit`, and all of them run the same host test suite.
+A host adapter has three functions and no scheduling logic. `ssh` and `local` work today, and `fly` is next. Kubernetes, AWS and others can be added as plugins without changing `sendit`, and all of them run the same host test suite.
 
 The `ssh` host restarts a crashed coordinator, but not after the machine itself reboots. Run `sendit coordinator up` again then.
 
 #### The Fly.io host
+
+**Not finished.** This section is the design. Until it is built and tested, use the `ssh` host.
 
 Fly.io can do all four, but some of its defaults work against us, so the adapter sets these itself:
 
