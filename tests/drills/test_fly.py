@@ -4,12 +4,13 @@ import json
 import time
 
 import pytest
-from fakes.fly import FakeFly
+from fakes.fly import FakeFly, cached_unpacked_app
 from fakes.s3 import KEYS, FakeS3
-from test_hosts import SLOW, ask, running
+from test_hosts import ask, running, slow_runner, wait_for_ledger_copy
 
 from sendit.adapters import images
 from sendit.adapters.agent.remote import Installer
+from sendit.adapters.fly import until as fly_until
 from sendit.adapters.home import Home
 from sendit.adapters.private import PrivateCopies
 from sendit.adapters.providers.fly import FlyProvider
@@ -51,21 +52,31 @@ max_hourly_usd_per_node = 0.1
 APP = "sendit-me-project"
 
 
+@pytest.fixture(scope="session")
+def packed_app(tmp_path_factory):
+    return cached_unpacked_app(tmp_path_factory.mktemp("sendit-app"))
+
+
 @pytest.fixture
-def fly(project, tmp_path, monkeypatch):
+def fly(project, tmp_path, monkeypatch, packed_app):
     # The pretend machines run on this computer, so they get this computer's agent.
     from sendit.adapters.hosts import fly as host
-    from sendit.adapters.hosts.package import build_package
 
-    monkeypatch.setattr(host, "build_package", lambda system, machine: build_package("Darwin" if __import__("sys").platform == "darwin" else "Linux", __import__("platform").machine()))  # fmt: skip
+    pkg, app_dir = packed_app
+    monkeypatch.setattr(host, "build_package", lambda system, machine: pkg)
     monkeypatch.setattr(host, "find_digest", lambda image: None)
+    monkeypatch.setattr(
+        host, "until", lambda check, patience, every: fly_until(check, patience, min(every, 0.05))
+    )
     monkeypatch.setattr(images, "find_digest", lambda image: None)
     monkeypatch.chdir(project.root)
     monkeypatch.delenv("SENDIT_TOKEN", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("FLY_KEY", "fly-token")
     monkeypatch.setenv("STORE_KEY", f"{KEYS.access}:{KEYS.secret}")
-    store, fake = FakeS3(), FakeFly(tmp_path / "fly")
+    store = FakeS3()
+    fake = FakeFly(tmp_path / "fly", app_cache={pkg.sha256[:16]: app_dir})
+    fake.store = store
     text = SETTINGS.format(fly=fake.url, public=fake.public_url, store=store.url, cli=fake.cli)
     (project.root / "sendit.toml").write_text(text)
     (project.root / "targets").mkdir()
@@ -98,16 +109,18 @@ def test_a_study_on_fly_with_its_coordinator_on_fly(fly, capsys):
     assert code == 0 and found["state"] == "missing" and APP not in fly.apps
 
 
-def test_a_dead_fly_server_mid_run_loses_nothing(fly, project, capsys):
-    project.runner.write_text(SLOW)
+def test_a_dead_fly_server_mid_run_loses_nothing(fly, project, capsys, tmp_path):
+    gate = tmp_path / "release"
+    project.runner.write_text(slow_runner(gate))
     ask(capsys, "coordinator", "up", "--yes")
     code, started = ask(capsys, "run", "--target", "cpu", "--detach", "--max-usd", "1")
     assert code == 0, started
     running(capsys, started["run"], 2)
-    time.sleep(6)
+    wait_for_ledger_copy(fly.store, started["run"])
     fly.lose_server(APP)
     code, found = ask(capsys, "coordinator", "up", "--yes")
     assert code == 0, found
+    gate.touch()
     code, status = ask(capsys, "attach", started["run"])
     assert code == 0 and status["outcome"] == "done", status
     assert {job["attempt"] for job in status["job_list"]} == {1}
@@ -118,10 +131,10 @@ def provider(fly, tmp_path, **options):
                        pause=0.0, patience=0.01, **options)  # fmt: skip
 
 
-def test_names_sizes_and_prices(fly, tmp_path):
+def test_names_sizes_and_prices(pretend, tmp_path):
     with pytest.raises(ValueError, match="choose an app"):
-        provider(fly, tmp_path)
-    here = provider(fly, tmp_path, app="me-jobs")
+        provider(pretend, tmp_path)
+    here = provider(pretend, tmp_path, app="me-jobs")
 
     def offer(region=None, **node):
         return here.offers(Target.parse({"backend": "fly", "region": region, "node": node}))[0]
@@ -139,9 +152,9 @@ def test_names_sizes_and_prices(fly, tmp_path):
         offer(size="huge")
 
 
-def test_an_app_name_somebody_else_has_is_explained(fly, tmp_path):
-    fly.apps["me-jobs"] = {"stranger": True}
-    here = provider(fly, tmp_path, app="me-jobs")
+def test_an_app_name_somebody_else_has_is_explained(pretend, tmp_path):
+    pretend.apps["me-jobs"] = {"stranger": True}
+    here = provider(pretend, tmp_path, app="me-jobs")
     with pytest.raises(ValueError, match="somebody else"):
         here._api.ensure_app("me-jobs", "personal")
 
@@ -178,7 +191,7 @@ def test_a_fly_machine_ends_itself_when_the_coordinator_never_comes_back(pretend
     deadline = time.monotonic() + 20
     machines = pretend.apps["me-jobs"]["machines"]
     while machines and time.monotonic() < deadline:
-        time.sleep(0.3)
+        time.sleep(0.05)
         with pretend.lock:
             for machine in list(machines.values()):
                 pretend.refresh(pretend.apps["me-jobs"], machine)

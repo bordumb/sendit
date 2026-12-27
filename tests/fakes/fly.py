@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import platform
+import re
 import signal
 import socket
 import subprocess
@@ -15,6 +17,35 @@ from urllib.parse import parse_qsl, urlsplit
 
 from fakes.aws import stop_agent
 from fakes.shell import ask_uv
+
+from sendit.adapters.hosts.package import Package, build_package, unpack_script
+
+_CACHED_APP: tuple[Package, Path] | None = None
+
+
+def cached_unpacked_app(root: Path) -> tuple[Package, Path]:
+    """Build and unpack the real sendit package + uv venv once per pytest worker."""
+    global _CACHED_APP
+    if _CACHED_APP is not None and (_CACHED_APP[1] / "ready").is_file():
+        return _CACHED_APP
+    pkg = build_package(platform.system(), platform.machine())
+    archive = root / "app.tar.gz"
+    archive.write_bytes(pkg.data)
+    script = unpack_script(str(root), f'"{archive}"', pkg)
+    env = {
+        "PATH": os.environ["PATH"],
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+        "HOME": str(root),
+        "UV_CACHE_DIR": ask_uv("cache", "dir"),
+        "UV_PYTHON_PREFERENCE": "only-managed",
+        "UV_PYTHON_INSTALL_DIR": ask_uv("python", "dir"),
+    }
+    subprocess.run(["bash", "-c", f"set -e; {script}"], env=env, check=True)
+    archive.unlink(missing_ok=True)
+    app_dir = root / "app" / pkg.sha256[:16]
+    assert (app_dir / "ready").is_file()
+    _CACHED_APP = (pkg, app_dir)
+    return _CACHED_APP
 
 CREATE = {
     "config", "image_pins", "lease_ttl", "min_secrets_version", "name", "region", "skip_launch",
@@ -36,8 +67,11 @@ eval "exec $1"
 
 
 class FakeFly:
-    def __init__(self, root: Path, *, token="fly-token") -> None:
+    def __init__(
+        self, root: Path, *, token="fly-token", app_cache: dict[str, Path] | None = None
+    ) -> None:
         self.root, self.token = root, token
+        self.app_cache = dict(app_cache or {})
         root.mkdir(parents=True)
         self.apps: dict[str, dict] = {}
         self.stock = 100
@@ -78,7 +112,9 @@ class FakeFly:
             do_GET = do_POST = do_DELETE = handle_any
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
 
     def answer(self, method, words, query, body):
@@ -199,7 +235,17 @@ class FakeFly:
         data = self.root / (volumes[0] if volumes else machine["id"])
         text = text.replace("/data/", f"{data}/data/").replace("/sendit/setup", f"{home}/setup")
         text = text.replace("/sendit/boot", f"{home}/boot")
+        text = text.replace("do sleep 5; done", "do sleep 0.1; done")
         return text.replace("0.0.0.0:8080", f"127.0.0.1:{self.public}")
+
+    def _seed_app_cache(self, script: str) -> None:
+        for sha16, cached in self.app_cache.items():
+            match = re.search(rf'\[ -e "([^"]+/app/{re.escape(sha16)})/ready" \]', script)
+            if match:
+                target = Path(match.group(1))
+                if not target.exists():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.symlink_to(cached)
 
     def launch(self, app, machine):
         config, home = machine["config"], self.home(machine)
@@ -209,10 +255,15 @@ class FakeFly:
         for item in config.get("files") or []:
             text = base64.b64decode(item["raw_value"]).decode()
             path = home / Path(item["guest_path"]).name
-            path.write_text(self.local(app, machine, text) if path.suffix == ".sh" else text)
+            if path.suffix == ".sh":
+                text = self.local(app, machine, text)
+                self._seed_app_cache(text)
+            path.write_text(text)
         env = {"PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
         env |= {"UV_CACHE_DIR": ask_uv("cache", "dir"), "UV_PYTHON_PREFERENCE": "only-managed"}
         env |= {"UV_PYTHON_INSTALL_DIR": ask_uv("python", "dir")}
+        if "SENDIT_TEST_FAST" in os.environ:
+            env["SENDIT_TEST_FAST"] = os.environ["SENDIT_TEST_FAST"]
         env |= config.get("env") or {}
         env |= app["secrets"] | {"HOME": str(home)}
         command = [self.local(app, machine, word) for word in config["init"]["exec"]]
