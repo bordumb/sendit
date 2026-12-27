@@ -17,7 +17,8 @@ class CorruptBlobError(OSError):
     """Stored bytes no longer match their name."""
 
 
-def _checked_name(name: str) -> PurePosixPath:
+def checked_name(name: str) -> PurePosixPath:
+    """Return a record name that stays inside its folder."""
     path = PurePosixPath(name)
     if path.is_absolute() or ".." in path.parts or not path.parts:
         raise ValueError(f"invalid record name {name!r}")
@@ -42,6 +43,11 @@ class LocalBlobStore:
     def local_root(self) -> Path | None:
         """Folder that local workers may use directly."""
         return self._root
+
+    @property
+    def largest_file(self) -> int:
+        """Folders take files of any size."""
+        return 2**63
 
     def blob_path(self, sha256: str) -> Path:
         """Return where a blob lives."""
@@ -138,7 +144,7 @@ class LocalBlobStore:
 
     def put_record(self, name: str, data: bytes, *, only_if_absent: bool = False) -> bool:
         """Store a small named record."""
-        path = self._root / "records" / _checked_name(name)
+        path = self._root / "records" / checked_name(name)
         if only_if_absent:
             return create_only(path, data)
         write_atomic(path, data)
@@ -146,7 +152,7 @@ class LocalBlobStore:
 
     def get_record(self, name: str) -> bytes | None:
         """Return a named record."""
-        path = self._root / "records" / _checked_name(name)
+        path = self._root / "records" / checked_name(name)
         return path.read_bytes() if path.is_file() else None
 
     def list_records(self, prefix: str) -> Iterator[str]:

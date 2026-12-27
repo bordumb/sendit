@@ -766,7 +766,10 @@ fn save_outputs(agent: &Agent, order: &JobOrder, work: &Work, result: Value) -> 
         agent
             .blobs
             .publish(blob, job, &|| agent.expired())
-            .map_err(|error| Problem::new("transfer", error.to_string()))?;
+            .map_err(|error| {
+                let refused = error.kind() == io::ErrorKind::InvalidInput;
+                Problem::new(if refused { "invalid_output" } else { "transfer" }, error.to_string())
+            })?;
     }
     Ok((json!(record), outputs))
 }

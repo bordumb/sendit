@@ -17,6 +17,11 @@ class BlobStorePort(Protocol):
         """Folder that local workers may read and write directly, if there is one."""
         ...
 
+    @property
+    def largest_file(self) -> int:
+        """The most bytes one file may have."""
+        ...
+
     def has(self, sha256: str) -> bool:
         """Whether a blob is stored."""
         ...

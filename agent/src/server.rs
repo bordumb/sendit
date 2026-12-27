@@ -135,6 +135,7 @@ fn handle(agent: &Arc<Agent>, op: &str, args: Value) -> Result<Value, String> {
         "secrets" => agent.set_secrets(parse::<BTreeMap<String, String>>(args)?),
         "stored" => agent.blobs.answer(&text(&args, "sha256"), None),
         "upload" => agent.blobs.answer(&text(&args, "sha256"), Some(text(&args, "link"))),
+        "refuse" => agent.blobs.refuse(&text(&args, "sha256"), text(&args, "reason")),
         "missing" => {
             let names: Vec<String> = parse(args["names"].clone())?;
             let absent: Vec<String> = names.into_iter().filter(|n| !agent.blobs.has(n)).collect();

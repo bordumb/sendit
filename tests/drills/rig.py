@@ -25,8 +25,11 @@ FAST = Settings(owner="t", poll_seconds=0.2, dead_after=3.0, release_every=1.0)
 
 
 class Bench:
-    def __init__(self, project, *, shared=True, settings=FAST, provider=None, blobs=None):
+    def __init__(
+        self, project, *, shared=True, settings=FAST, provider=None, blobs=None, relay=None
+    ):
         self.project = project
+        self.relay = relay or (send_bytes, receive_bytes)
         self.home = project.root / "home"
         self.blobs = blobs or LocalBlobStore(self.home / "store")
         self.ledger = SqliteLedger(self.home / "ledger.db")
@@ -42,7 +45,7 @@ class Bench:
             ledger=self.ledger,
             blobs=self.blobs,
             links=CommandLinks(),
-            relay=(send_bytes, receive_bytes),
+            relay=self.relay,
             provider=lambda target: self.provider,
             vault=self.vault,
             sealed=self.sealed,

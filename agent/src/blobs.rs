@@ -3,6 +3,7 @@
 use crate::clock;
 use crate::events::EventLog;
 use crate::wire::BlobSource;
+use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,6 +47,7 @@ pub fn hash_file(path: &Path) -> io::Result<(String, u64)> {
 enum Upload {
     Waiting,
     Link(String),
+    Refused(String),
     Done,
 }
 
@@ -251,6 +253,12 @@ impl Blobs {
         self.changed.notify_all();
     }
 
+    /// The store will never take this file.
+    pub fn refuse(&self, sha: &str, reason: String) {
+        self.uploads.lock().unwrap().insert(sha.to_owned(), Upload::Refused(reason));
+        self.changed.notify_all();
+    }
+
     /// Send a blob to the store, trying again until it arrives or `give_up` says stop.
     pub fn publish(
         &self,
@@ -293,6 +301,9 @@ impl Blobs {
                 let mut uploads = self.uploads.lock().unwrap();
                 match uploads.get(sha) {
                     Some(Upload::Done) => return Ok(()),
+                    Some(Upload::Refused(reason)) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, reason.clone()));
+                    }
                     Some(Upload::Link(link)) => {
                         let link = link.clone();
                         uploads.insert(sha.to_owned(), Upload::Waiting);
@@ -317,8 +328,12 @@ impl Blobs {
                 }
             };
             if let Some(link) = step {
-                let sent = ureq::put(&link)
-                    .set("Content-Length", &size.to_string())
+                let mut request = ureq::put(&link).set("Content-Length", &size.to_string());
+                // The link may insist on the checksum, so the store can refuse other bytes.
+                if link.contains("x-amz-checksum-sha256") {
+                    request = request.set("x-amz-checksum-sha256", &checksum(sha));
+                }
+                let sent = request
                     .timeout(Duration::from_secs(3600))
                     .send(self.open(sha)?);
                 if sent.is_ok() {
@@ -336,6 +351,13 @@ impl Blobs {
             }
         }
     }
+}
+
+/// The hash as S3 writes it.
+fn checksum(sha: &str) -> String {
+    let bytes: Vec<u8> =
+        (0..sha.len() / 2).filter_map(|n| u8::from_str_radix(&sha[2 * n..2 * n + 2], 16).ok()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// Links carry signatures, so they never appear in messages.

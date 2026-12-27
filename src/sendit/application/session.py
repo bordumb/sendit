@@ -145,6 +145,11 @@ class NodeSession:
 
     def _store(self, link: NodeLink, data: dict[str, Any]) -> None:
         sha256, size = data["sha256"], data["size"]
+        if size > self._blobs.largest_file:
+            limit = self._blobs.largest_file // 1024**3
+            text = f"the store takes files up to {limit} GB. Save this output in smaller pieces"
+            link.call("refuse", {"sha256": sha256, "reason": text})
+            return
         if not self._blobs.has(sha256):
             address = self._blobs.upload_link(sha256, size)
             if address is not None:
