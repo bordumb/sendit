@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from ..domain.jobs import Job, JobKind
 from ..domain.study import Mode
-from .state import JobState, JobStatus, NodeInfo, RunState
+from .state import JobState, JobStatus, NodeInfo, NodeStatus, RunState
 
 HIDDEN = "hidden until the run finishes"
 
@@ -29,6 +30,15 @@ def _scores(run: RunState, job: Job) -> bool:
     return job.kind is JobKind.SCORE or (
         run.document.evaluator is not None and job.stage == "score"
     )
+
+
+def metric_hidden(run: RunState, state: JobState, metric_name: str) -> bool:
+    """Whether one metric on one job must stay hidden under confirm anti-peeking."""
+    if not scores_hidden(run):
+        return False
+    if _scores(run, state.job):
+        return True
+    return _is_score(metric_name, _secret_names(run))
 
 
 def visible_values(run: RunState, state: JobState) -> dict[str, Any]:
@@ -64,6 +74,93 @@ def visible_non_finite_logged(run: RunState, state: JobState) -> dict[str, int]:
     return {name: count for name, count in found.items() if not _is_score(name, secret)}
 
 
+def _stall_seconds(run: RunState, state: JobState, now: float | None) -> float | None:
+    if state.status is not JobStatus.RUNNING or now is None:
+        return None
+    stage = next((s for s in run.document.stages if s.name == state.job.stage), None)
+    threshold = float(stage.stall_warn) if stage is not None else 300.0
+    progress = state.live.get("progress") or {}
+    last_ts = progress.get("updated_at") or state.live.get("updated_at") or state.started_at
+    if last_ts is None:
+        return None
+    quiet = now - float(last_ts)
+    if quiet < threshold:
+        return None
+    for spot in state.places:
+        node = run.nodes.get(spot.node)
+        if (
+            node is not None
+            and isinstance(node.live.get("gpu_percent"), int | float)
+            and float(node.live["gpu_percent"]) >= 5.0
+        ):
+            return None
+    return round(quiet, 1)
+
+
+def _visible_events(
+    events: list[dict[str, Any]], hidden: bool, is_score_job: bool, secret: set[str]
+) -> list[dict[str, Any]]:
+    if not events:
+        return []
+    if hidden and is_score_job:
+        return []
+    if not hidden:
+        return [dict(item) for item in events]
+    cleaned: list[dict[str, Any]] = []
+    for item in events:
+        data = item.get("data") or {}
+        if isinstance(data, Mapping):
+            safe_data = {k: v for k, v in data.items() if not _is_score(str(k), secret)}
+        else:
+            safe_data = {}
+        cleaned.append({**item, "data": safe_data})
+    return cleaned
+
+
+def visible_live(run: RunState, state: JobState, now: float | None = None) -> dict[str, Any]:
+    """Return bounded live observability state for one job, strictly honoring confirm hiding."""
+    raw = state.live
+    stalled = _stall_seconds(run, state, now)
+    if not raw and stalled is None:
+        return {}
+    hidden = scores_hidden(run)
+    is_score_job = _scores(run, state.job)
+    secret = _secret_names(run) if hidden else set()
+    out: dict[str, Any] = {}
+    if progress := raw.get("progress"):
+        out["progress"] = dict(progress)
+    if "updated_at" in raw:
+        out["updated_at"] = raw["updated_at"]
+    if stalled is not None:
+        out["stalled_seconds"] = stalled
+    if not (hidden and is_score_job):
+        if latest := raw.get("latest"):
+            kept = {k: v for k, v in latest.items() if not hidden or not _is_score(k, secret)}
+            if kept:
+                out["latest"] = kept
+        if summary := raw.get("summary"):
+            kept_s = {
+                k: dict(v) for k, v in summary.items() if not hidden or not _is_score(k, secret)
+            }
+            if kept_s:
+                out["summary"] = kept_s
+        if spark := raw.get("spark"):
+            kept_sp = {
+                k: list(v) for k, v in spark.items() if not hidden or not _is_score(k, secret)
+            }
+            if kept_sp:
+                out["spark"] = kept_sp
+        if warnings := raw.get("warnings"):
+            kept_w = {
+                k: dict(v) for k, v in warnings.items() if not hidden or not _is_score(k, secret)
+            }
+            if kept_w:
+                out["warnings"] = kept_w
+        if events := _visible_events(list(raw.get("events") or ()), hidden, is_score_job, secret):
+            out["events"] = events
+    return out
+
+
 def visible_text(run: RunState, state: JobState | None, text: str) -> str:
     """Return log text, without lines that mention a hidden score."""
     if not scores_hidden(run):
@@ -78,12 +175,54 @@ def visible_text(run: RunState, state: JobState | None, text: str) -> str:
     return "".join(lines)
 
 
+def _run_economics(run: RunState) -> tuple[float, float | None, float | None]:
+    burn = sum(
+        node.hourly_usd
+        for node in run.nodes.values()
+        if node.status in (NodeStatus.REQUESTED, NodeStatus.READY)
+    )
+    if not run.active:
+        return round(burn, 4), None, None
+    running = [s for s in run.jobs.values() if s.status is JobStatus.RUNNING]
+    waiting = [s for s in run.jobs.values() if s.status is JobStatus.WAITING]
+    done_durs = [
+        float(s.ended_at - s.started_at)
+        for s in run.jobs.values()
+        if s.status is JobStatus.DONE
+        and not s.reused
+        and s.started_at is not None
+        and s.ended_at is not None
+        and s.ended_at > s.started_at
+    ]
+    running_etas = [
+        float(eta)
+        for s in running
+        if isinstance(eta := (s.live.get("progress") or {}).get("eta_seconds"), int | float)
+    ]
+    est_seconds: float | None = None
+    if running_etas:
+        current_wave = max(running_etas)
+        extra_waves = 0.0
+        if waiting and running:
+            avg_job = sum(done_durs) / len(done_durs) if done_durs else current_wave
+            parallel = max(1, len(running))
+            extra_waves = (len(waiting) / parallel) * avg_job
+        est_seconds = round(max(0.0, current_wave + extra_waves), 1)
+    elif done_durs and (running or waiting):
+        avg_job = sum(done_durs) / len(done_durs)
+        parallel = max(1, len(running))
+        est_seconds = round(((len(running) + len(waiting)) / parallel) * avg_job, 1)
+    est_usd = round(burn * est_seconds / 3600.0, 4) if est_seconds is not None and burn > 0 else None
+    return round(burn, 4), est_seconds, est_usd
+
+
 def run_summary(run: RunState, now: float, note: str = "") -> dict[str, Any]:
     """Return one line's worth of facts about a run."""
     counts = {status.value: 0 for status in JobStatus}
     for state in run.jobs.values():
         counts[state.status.value] += 1
     lease = run.target.lease
+    burn_rate, est_seconds, est_usd = _run_economics(run)
     return {
         "run": run.id,
         "study": run.document.study.name,
@@ -98,6 +237,9 @@ def run_summary(run: RunState, now: float, note: str = "") -> dict[str, Any]:
         "reused": sum(state.reused for state in run.jobs.values()),
         "spent_usd": round(run.spent(now), 4),
         "budget_usd": lease.max_budget_usd if lease else None,
+        "burn_rate_usd_hr": burn_rate,
+        "est_remaining_seconds": est_seconds,
+        "est_remaining_usd": est_usd,
         "submitted_at": run.submitted_at,
         "finished_at": run.finished_at,
         "lease_ends": run.lease_ends if lease and run.active else None,
@@ -107,7 +249,7 @@ def run_summary(run: RunState, now: float, note: str = "") -> dict[str, Any]:
     }
 
 
-def _job(run: RunState, state: JobState) -> dict[str, Any]:
+def _job(run: RunState, state: JobState, now: float | None = None) -> dict[str, Any]:
     failure = state.failure if state.status is not JobStatus.DONE else None
     item: dict[str, Any] = {
         "key": state.job.key,
@@ -130,6 +272,8 @@ def _job(run: RunState, state: JobState) -> dict[str, Any]:
         "usage": (state.result or {}).get("usage"),
         "resources": state.job.resources.model_dump(mode="json"),
     }
+    if live := visible_live(run, state, now):
+        item["live"] = live
     if bad := visible_non_finite(run, state):
         item["non_finite"] = bad
     if logged_bad := visible_non_finite_logged(run, state):
@@ -156,7 +300,7 @@ def _node_cuda(node: NodeInfo) -> str | None:
 
 
 def _node(node: NodeInfo) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "name": node.name,
         "status": node.status.value,
         "gpus": node.gpus,
@@ -175,13 +319,21 @@ def _node(node: NodeInfo) -> dict[str, Any]:
         "reason": node.reason,
         "no_stock": node.no_stock,
     }
+    if node.live:
+        out["live"] = dict(node.live)
+    return out
 
 
 def run_detail(run: RunState, now: float, note: str = "") -> dict[str, Any]:
     """Return everything about a run that fits on a screen or in a program."""
-    return {
+    detail = {
         **run_summary(run, now, note),
-        "job_list": [_job(run, state) for state in run.jobs.values()],
+        "job_list": [_job(run, state, now) for state in run.jobs.values()],
         "machines": [_node(node) for node in run.nodes.values()],
         "target": run.target.model_dump(mode="json", exclude_defaults=True),
     }
+    if run.document.metrics:
+        detail["metrics"] = {
+            name: spec.model_dump(mode="json") for name, spec in run.document.metrics.items()
+        }
+    return detail

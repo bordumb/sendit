@@ -15,6 +15,7 @@ from ..domain.placement import Assignment, NodeShape
 from ..domain.primitives import tuples
 from ..domain.study import Mode, StudyDocument
 from ..domain.target import Target
+from .live import is_non_finite_metric, update_live
 from .submission import Submission
 
 
@@ -69,6 +70,8 @@ class JobState:
     ended_at: float | None = None
     non_finite_logged: dict[str, int] = field(default_factory=dict)
     non_finite_points: int = 0
+    live: dict[str, Any] = field(default_factory=dict)
+    metrics_log: dict[str, Any] | None = None
 
 
 @dataclass
@@ -91,6 +94,7 @@ class NodeInfo:
     boot_seconds: float | None = None
     prepare_seconds: float | None = None
     ready_at: float | None = None
+    live: dict[str, Any] = field(default_factory=dict)
 
     @property
     def usable(self) -> bool:
@@ -198,6 +202,8 @@ def _attempt_started(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     job.resumed_from = data.get("resumed_from")
     job.non_finite_logged = {}
     job.non_finite_points = 0
+    job.live = {}
+    job.metrics_log = None
 
 
 def _rank_done(run: RunState, _: Entry, data: dict[str, Any]) -> None:
@@ -211,6 +217,8 @@ def _attempt_failed(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     job.ended_at = entry.time
     job.places = ()
     job.ranks_done = {}
+    if data.get("metrics_log"):
+        job.metrics_log = data["metrics_log"]
     if data["uses_retry"]:
         job.retries_used += 1
     if data["blames_machine"]:
@@ -234,6 +242,8 @@ def _checkpoint(run: RunState, _: Entry, data: dict[str, Any]) -> None:
 def _job_done(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     job = run.jobs[data["job_id"]]
     job.status, job.result, job.ended_at = JobStatus.DONE, data, entry.time
+    if data.get("metrics_log"):
+        job.metrics_log = data["metrics_log"]
     for place in job.places:
         if place.node in run.nodes:
             run.nodes[place.node].strikes = 0
@@ -243,6 +253,8 @@ def _job_done(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
 def _job_failed(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     job = run.jobs[data["job_id"]]
     job.status, job.failure, job.ended_at = JobStatus.FAILED, data, entry.time
+    if data.get("metrics_log"):
+        job.metrics_log = data["metrics_log"]
     job.places = ()
 
 
@@ -313,38 +325,27 @@ def _finished(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     run.finished_at, run.outcome = entry.time, data["outcome"]
 
 
-_NON_FINITE_TEXT = frozenset({"nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
-
-
-def _is_non_finite_metric(value: Any) -> bool:
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, float):
-        return not math.isfinite(value)
-    if isinstance(value, str):
-        return value.strip().lower() in _NON_FINITE_TEXT
-    return False
-
-
-def _metrics(run: RunState, _: Entry, data: dict[str, Any]) -> None:
+def _metrics(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     run.metric_marks[data["node"]] = data["event"]
     job = run.jobs.get(data["job_id"])
-    for point in data["points"]:
-        values = point.get("values") or {}
-        saw_non_finite = False
-        for name, value in values.items():
-            if _is_non_finite_metric(value):
-                saw_non_finite = True
-                if job is not None:
+    points = data["points"]
+    if job is not None:
+        for point in points:
+            values = point.get("values") or {}
+            saw_non_finite = False
+            for name, value in values.items():
+                if is_non_finite_metric(value):
+                    saw_non_finite = True
                     key = str(name)
                     job.non_finite_logged[key] = job.non_finite_logged.get(key, 0) + 1
-        if saw_non_finite and job is not None:
-            job.non_finite_points += 1
+            if saw_non_finite:
+                job.non_finite_points += 1
+        update_live(job.live, points, run.document.metrics, entry.time)
     search = run.document.search
     if search is None or search.watch is None or run.submission.purpose != "search":
         return
-    for point in data["points"]:
-        if point.get("step") is not None and search.watch in point["values"]:
+    for point in points:
+        if point.get("step") is not None and search.watch in point.get("values", {}):
             value = point["values"][search.watch]
             if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value):
                 line = run.curves.setdefault(data["job_id"], [])

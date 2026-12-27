@@ -195,12 +195,20 @@ impl Agent {
 
     pub fn heartbeat(&self) -> Value {
         let running = self.running.lock().unwrap().len();
-        json!({
+        let (cpu_percent, ram_gb) = machine::host_load();
+        let mut payload = json!({
             "heartbeat": clock::wall(),
             "running": running,
             "lease_left": self.lease_left(),
             "gpus": *self.readings.lock().unwrap(),
-        })
+        });
+        if let Some(cpu) = cpu_percent {
+            payload["cpu_percent"] = json!(cpu);
+        }
+        if let Some(ram) = ram_gb {
+            payload["ram_gb"] = json!(ram);
+        }
+        payload
     }
 
     pub fn has_secret(&self, name: &str) -> bool {
@@ -368,7 +376,14 @@ impl Agent {
             let gpus = machine::gpus();
             *self.readings.lock().unwrap() = gpus
                 .iter()
-                .map(|g| json!({ "index": g.index, "used_mib": g.used_mib, "busy": g.busy }))
+                .map(|g| {
+                    json!({
+                        "index": g.index,
+                        "used_mib": g.used_mib,
+                        "total_mib": g.total_mib,
+                        "busy": g.busy,
+                    })
+                })
                 .collect();
             for handle in self.running.lock().unwrap().values() {
                 let mine = gpus.iter().filter(|gpu| handle.gpus.contains(&gpu.index));

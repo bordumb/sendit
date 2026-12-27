@@ -466,6 +466,8 @@ class RunKeeper:
             if session.hello is not None and node.name not in self._resent:
                 self._resent.add(node.name)
                 self._welcome(node, session, session.hello)
+            if session.live:
+                node.live = dict(session.live)
             provider_ok = (
                 self._tools.monotonic() - self._described_at < 60 and not self._provider_error
             )
@@ -1133,7 +1135,7 @@ class RunKeeper:
                 self.record(
                     EntryType.METRICS, {**facts, "points": points, "node": name, "event": event.seq}
                 )
-                self._check_non_finite_limit(state, event.attempt)
+                self._check_metric_guards(state, event.attempt, points)
             return
         if event.type == "data_opened":
             self.record(EntryType.DATA_READ, {**facts, "opened": event.data["sha256"]})
@@ -1221,19 +1223,7 @@ class RunKeeper:
                 with contextlib.suppress(OSError):
                     self._tools.blobs.delete_blob(sha)
 
-    def _check_non_finite_limit(self, state: JobState, attempt: int) -> None:
-        """Abort a diverging job early when its stage sets `max_non_finite`."""
-        if state.status is not JobStatus.RUNNING or state.attempt != attempt:
-            return
-        stage = next((s for s in self.run.document.stages if s.name == state.job.stage), None)
-        limit = stage.max_non_finite if stage is not None else None
-        if limit is None or state.non_finite_points < limit:
-            return
-        detail = ", ".join(f"{k}×{n}" for k, n in sorted(state.non_finite_logged.items()))
-        reason = (
-            f"aborted early: logged non-finite metrics {state.non_finite_points} times "
-            f"(stage limit max_non_finite = {limit}): {detail}"
-        )
+    def _abort_job_early(self, state: JobState, attempt: int, reason: str) -> None:
         for spot in state.places:
             if spot.node in self._sessions:
                 stop = {
@@ -1247,6 +1237,50 @@ class RunKeeper:
                     "release", {"job_id": state.job.id, "attempt": attempt}
                 )
         self._attempt_failed(state, FailureKind.INVALID_OUTPUT, reason, "", [])
+
+    def _check_metric_guards(
+        self, state: JobState, attempt: int, points: list[dict[str, Any]]
+    ) -> None:
+        """Abort a diverging job early on `stage.max_non_finite` or `[metrics]` abort guards."""
+        if state.status is not JobStatus.RUNNING or state.attempt != attempt:
+            return
+        stage = next((s for s in self.run.document.stages if s.name == state.job.stage), None)
+        limit = stage.max_non_finite if stage is not None else None
+        if limit is not None and state.non_finite_points >= limit:
+            detail = ", ".join(f"{k}×{n}" for k, n in sorted(state.non_finite_logged.items()))
+            reason = (
+                f"aborted early: logged non-finite metrics {state.non_finite_points} times "
+                f"(stage limit max_non_finite = {limit}): {detail}"
+            )
+            self._abort_job_early(state, attempt, reason)
+            return
+        specs = self.run.document.metrics
+        if not specs:
+            return
+        for point in points:
+            step = point.get("step")
+            step_note = f" at step {step}" if step is not None else ""
+            for metric_name, raw_val in (point.get("values") or {}).items():
+                spec = specs.get(str(metric_name))
+                if spec is None or isinstance(raw_val, bool) or not isinstance(raw_val, int | float):
+                    continue
+                val = float(raw_val)
+                if not math.isfinite(val):
+                    continue
+                if spec.abort_above is not None and val > spec.abort_above:
+                    reason = (
+                        f"aborted early: metric {metric_name!r} = {val:.6g} exceeded "
+                        f"abort_above = {spec.abort_above:.6g}{step_note}"
+                    )
+                    self._abort_job_early(state, attempt, reason)
+                    return
+                if spec.abort_below is not None and val < spec.abort_below:
+                    reason = (
+                        f"aborted early: metric {metric_name!r} = {val:.6g} dropped below "
+                        f"abort_below = {spec.abort_below:.6g}{step_note}"
+                    )
+                    self._abort_job_early(state, attempt, reason)
+                    return
 
     def _failed(self, state: JobState, session: NodeSession, event: AgentEvent) -> None:
         data = event.data
@@ -1268,6 +1302,11 @@ class RunKeeper:
             [session.name],
             usage=sanitize_non_finite(data.get("usage")),
             log=data.get("log"),
+            metrics_log=(
+                blob(data["metrics_log"]).model_dump(mode="json")
+                if data.get("metrics_log")
+                else None
+            ),
         )
         session.do("release", {"job_id": state.job.id, "attempt": event.attempt})
         node = self.run.nodes[session.name]
@@ -1457,6 +1496,11 @@ class RunKeeper:
             "values": outcome["values"],
             "usage": sanitize_non_finite(data["usage"]),
             "log": blob(data["log"]).model_dump(mode="json") if data.get("log") else None,
+            "metrics_log": (
+                blob(data["metrics_log"]).model_dump(mode="json")
+                if data.get("metrics_log")
+                else None
+            ),
             "gpu_model": shape.gpu_model if shape else None,
             "nodes": [spot.node for spot in places],
         }

@@ -182,6 +182,41 @@ class CheckpointConfig(DomainModel):
     grace_seconds: Seconds = 60
 
 
+class MetricSpec(DomainModel):
+    """Optional display, grouping, and health-guard metadata for one logged metric."""
+
+    label: str | None = None
+    goal: Literal["higher", "lower", "info"] = "info"
+    format: str | None = None
+    headline: bool = False
+    group: str | None = None
+    warn_above: FiniteFloat | None = None
+    warn_below: FiniteFloat | None = None
+    abort_above: FiniteFloat | None = None
+    abort_below: FiniteFloat | None = None
+
+    @model_validator(mode="after")
+    def _check_spec(self) -> Self:
+        if self.format is not None:
+            try:
+                format(0.5, self.format)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid metric format {self.format!r}: {exc}") from exc
+        if (
+            self.warn_below is not None
+            and self.warn_above is not None
+            and self.warn_below >= self.warn_above
+        ):
+            raise ValueError("warn_below must be less than warn_above")
+        if (
+            self.abort_below is not None
+            and self.abort_above is not None
+            and self.abort_below >= self.abort_above
+        ):
+            raise ValueError("abort_below must be less than abort_above")
+        return self
+
+
 class Stage(DomainModel):
     """One step of a study, run once per partition or once per study."""
 
@@ -202,6 +237,7 @@ class Stage(DomainModel):
     params: tuple[ParamName, ...] = ()
     include: tuple[RelativePath, ...] = ()
     max_non_finite: int | None = Field(default=None, ge=1)
+    stall_warn: Seconds = 300
 
     @model_validator(mode="after")
     def _check_names(self) -> Self:
@@ -454,6 +490,7 @@ class StudyDocument(DomainModel):
     audit: AuditSpec | None = None
     controls: Controls = Controls()
     anchor: AnchorSpec | None = None
+    metrics: dict[str, MetricSpec] = Field(default_factory=dict)
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> StudyDocument:

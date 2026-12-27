@@ -158,6 +158,7 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
     let began = clock::steady();
     let log_path = agent.dir.join("logs").join(format!("{}-{}.log", order.job_id, order.attempt));
     let mut waited = 0.0;
+    let mut metrics_log: Option<BlobSource> = None;
     let outcome = prepare(agent, order).and_then(|work| {
         let result = wait_for_compiler(agent, order, handle, &mut waited)
             .and_then(|leads| supervise(agent, order, handle, &work, &log_path, leads));
@@ -173,6 +174,10 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
         for path in &work.opened {
             let _ = fs::remove_file(path);
         }
+        let metrics_path = work.scratch.join("metrics.jsonl");
+        if metrics_path.is_file() && fs::metadata(&metrics_path).is_ok_and(|m| m.len() > 0) {
+            metrics_log = agent.blobs.store_path(&metrics_path).ok();
+        }
         result
     });
     let log = agent.blobs.store_path(&log_path).ok();
@@ -183,6 +188,9 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
         "gpus": order.gpus.len(),
         "compile_wait": waited,
     });
+    if let Some(mlog) = &metrics_log {
+        let _ = agent.blobs.publish(mlog, job, &|| agent.expired());
+    }
     match outcome {
         Ok((result, outputs)) => {
             if let Some(log) = &log {
@@ -191,7 +199,13 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
             agent.events.emit(
                 "finished",
                 Some(job),
-                json!({ "record": result, "outputs": outputs, "usage": usage, "log": log }),
+                json!({
+                    "record": result,
+                    "outputs": outputs,
+                    "usage": usage,
+                    "log": log,
+                    "metrics_log": metrics_log,
+                }),
             );
         }
         Err(problem) => {
@@ -204,6 +218,7 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
                     "traceback": agent.hide_secrets(&problem.traceback),
                     "usage": usage,
                     "log": log,
+                    "metrics_log": metrics_log,
                 }),
             );
         }
@@ -714,9 +729,37 @@ fn serve_rank(
             let text = |name: &str| message[name].as_str().unwrap_or("").to_owned();
             let said = match message["type"].as_str().unwrap_or("") {
                 "hello" => Said::Hello,
-                "metric" => Said::Metric(json!({
-                    "step": message["step"],
-                    "values": message["values"],
+                "metric" => {
+                    let mut point = json!({
+                        "step": message["step"],
+                        "values": message["values"],
+                        "time": clock::wall(),
+                    });
+                    if !message["total"].is_null() {
+                        point["total"] = message["total"].clone();
+                    }
+                    if !message["phase"].is_null() {
+                        point["phase"] = message["phase"].clone();
+                    }
+                    Said::Metric(point)
+                }
+                "progress" => {
+                    let mut point = json!({
+                        "step": message["step"],
+                        "values": {},
+                        "time": clock::wall(),
+                    });
+                    if !message["total"].is_null() {
+                        point["total"] = message["total"].clone();
+                    }
+                    if !message["phase"].is_null() {
+                        point["phase"] = message["phase"].clone();
+                    }
+                    Said::Metric(point)
+                }
+                "event" => Said::Metric(json!({
+                    "event": { "name": text("name"), "data": message["data"] },
+                    "values": {},
                     "time": clock::wall(),
                 })),
                 "checkpoint" => {

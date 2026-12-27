@@ -113,6 +113,33 @@ pub fn can_block_network() -> bool {
     output("unshare", &["--net", "--map-root-user", "true"]).is_some()
 }
 
+/// Lightweight host CPU load percentage and used RAM (GiB) without spawning subprocesses.
+pub fn host_load() -> (Option<f64>, Option<f64>) {
+    let mut avg = [0.0f64; 3];
+    // SAFETY: `avg` has space for 3 doubles as required by getloadavg.
+    let cpu_percent = if unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) } >= 1 {
+        let cores = cpus().max(1) as f64;
+        Some(((avg[0] / cores) * 100.0).clamp(0.0, 100.0 * 4.0) * 10.0)
+            .map(|v| (v.round() / 10.0).min(100.0))
+    } else {
+        None
+    };
+    let ram_gb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+        let mut total_kb: Option<f64> = None;
+        let mut avail_kb: Option<f64> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest.split_whitespace().next()?.parse().ok();
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest.split_whitespace().next()?.parse().ok();
+            }
+        }
+        let used_gb = (total_kb? - avail_kb?).max(0.0) / (1024.0 * 1024.0);
+        Some((used_gb * 100.0).round() / 100.0)
+    });
+    (cpu_percent, ram_gb)
+}
+
 pub fn describe() -> Value {
     let gpus: Vec<Value> = gpus()
         .iter()

@@ -7,11 +7,14 @@ checked here holds everywhere.
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import re
 import secrets
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from statistics import fmean
 from typing import Any
 
 from pydantic import ValidationError
@@ -29,9 +32,17 @@ from .commits import CommitStore, read_tree
 from .coordinator import Coordinator, RefusedError, commit_space
 from .reaper import Reaper, provider_key
 from .searching import trial_table
-from .state import RunState, blob
+from .state import JobState, RunState, blob
 from .submission import Submission
-from .views import run_detail, run_summary, visible_text
+from .views import (
+    metric_hidden,
+    run_detail,
+    run_summary,
+    scores_hidden,
+    visible_live,
+    visible_text,
+    visible_values,
+)
 
 API_VERSION = 1
 
@@ -292,6 +303,172 @@ def _logs(service: Service, who: Grant, args: dict[str, Any]) -> Any:
             }
             for _, job, attempt, text in rows
         ],
+        "events": [
+            {"job": state.job.key, **ev}
+            for state in run.jobs.values()
+            if job_id is None or state.job.id == job_id
+            for ev in visible_live(run, state).get("events", ())
+        ],
+    }
+
+
+def _metric_group(name: str, specs: Mapping[str, Any]) -> str | None:
+    spec = specs.get(name)
+    if spec is not None and spec.group:
+        return str(spec.group)
+    if "/" in name:
+        return name.split("/", 1)[0]
+    return None
+
+
+def _read_full_metrics(
+    service: Service, run: RunState, state: JobState
+) -> list[dict[str, Any]]:
+    """Read full-resolution metric points for one job, enforcing confirm anti-peeking."""
+    raw_points: list[dict[str, Any]] = []
+    if state.metrics_log and (sha := state.metrics_log.get("sha256")) and service.blobs.has(sha):
+        try:
+            text = service.blobs.read(sha).decode("utf-8", errors="replace")
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    raw_points.append(item)
+        except (OSError, ValueError):
+            raw_points = []
+    if not raw_points:
+        for entry in service.ledger.entries(run=run.id, types=[EntryType.METRICS]):
+            if (
+                entry.data.get("job_id") == state.job.id
+                and entry.data.get("attempt") == state.attempt
+            ):
+                for pt in entry.data.get("points") or ():
+                    if isinstance(pt, dict):
+                        raw_points.append(pt)
+    cleaned: list[dict[str, Any]] = []
+    for pt in raw_points:
+        values = pt.get("values") or {}
+        if not isinstance(values, Mapping):
+            continue
+        safe = {
+            str(k): v
+            for k, v in values.items()
+            if not metric_hidden(run, state, str(k))
+            and isinstance(v, int | float)
+            and not isinstance(v, bool)
+            and math.isfinite(float(v))
+        }
+        if safe:
+            cleaned.append(
+                {
+                    "time": pt.get("time"),
+                    "step": pt.get("step"),
+                    "phase": pt.get("phase"),
+                    "values": safe,
+                }
+            )
+    return cleaned
+
+
+@operation("metrics", Power.READ)
+def _metrics_op(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Inspect live or finished metric series, respecting confirm anti-peeking."""
+    del who
+    wanted_metrics = set(args.get("metrics") or ())
+    wanted_group = args.get("group")
+    wanted_arm = args.get("arm")
+    wanted_seed = args.get("seed")
+    full = bool(args.get("full", False))
+    now = service.clock()
+    with service.coordinator.lock:
+        run = service.run(args.get("run", ""))
+        only_job = find_job(run, args["job"]) if args.get("job") else None
+        specs = run.document.metrics
+        hidden = scores_hidden(run)
+        states = [
+            state
+            for state in run.jobs.values()
+            if (only_job is None or state.job.id == only_job)
+            and (wanted_arm is None or state.job.arm == wanted_arm)
+            and (wanted_seed is None or state.job.seed == wanted_seed)
+        ]
+
+    series: list[dict[str, Any]] = []
+    arm_buckets: dict[tuple[str, str], list[float]] = {}
+    for state in states:
+        live = visible_live(run, state, now)
+        latest: dict[str, float] = dict(live.get("latest") or {})
+        summary: dict[str, dict[str, Any]] = dict(live.get("summary") or {})
+        spark_map: dict[str, list[float]] = dict(live.get("spark") or {})
+        warn_map: dict[str, dict[str, Any]] = dict(live.get("warnings") or {})
+        final_vals = visible_values(run, state)
+        for name, val in final_vals.items():
+            if isinstance(val, int | float) and not isinstance(val, bool) and math.isfinite(val):
+                latest.setdefault(name, float(val))
+        full_points = _read_full_metrics(service, run, state) if full else []
+        full_by_metric: dict[str, list[dict[str, Any]]] = {}
+        if full_points:
+            for pt in full_points:
+                for k, v in pt["values"].items():
+                    full_by_metric.setdefault(k, []).append(
+                        {"step": pt.get("step"), "time": pt.get("time"), "value": float(v)}
+                    )
+                    latest.setdefault(k, float(v))
+        for name in sorted(latest):
+            grp = _metric_group(name, specs)
+            if wanted_metrics and name not in wanted_metrics:
+                continue
+            if wanted_group is not None and grp != wanted_group:
+                continue
+            val = float(latest[name])
+            stat = summary.get(name) or {}
+            pts = full_by_metric.get(name)
+            row: dict[str, Any] = {
+                "job": state.job.key,
+                "job_id": state.job.id,
+                "stage": state.job.stage,
+                "arm": state.job.arm,
+                "seed": state.job.seed,
+                "status": state.status.value,
+                "metric": name,
+                "group": grp,
+                "last": val,
+                "min": float(stat.get("min", val)),
+                "max": float(stat.get("max", val)),
+                "count": int(stat.get("count", len(pts) if pts else 1)),
+                "trend": str(stat.get("trend", "flat")),
+                "spark": list(spark_map.get(name) or ([p["value"] for p in pts] if pts else [val])),
+                "warning": warn_map.get(name),
+            }
+            if full:
+                row["points"] = pts or [{"step": None, "time": state.ended_at, "value": val}]
+            series.append(row)
+            arm_key = state.job.arm or "(default)"
+            arm_buckets.setdefault((arm_key, name), []).append(val)
+
+    by_arm = [
+        {
+            "arm": arm_name,
+            "metric": metric_name,
+            "group": _metric_group(metric_name, specs),
+            "n": len(vals),
+            "mean": round(fmean(vals), 6),
+            "min": min(vals),
+            "max": max(vals),
+        }
+        for (arm_name, metric_name), vals in sorted(arm_buckets.items())
+    ]
+    return {
+        "run": run.id,
+        "study": run.document.study.name,
+        "mode": run.mode.value,
+        "active": run.active,
+        "scores_hidden": hidden,
+        "specs": {k: v.model_dump(mode="json") for k, v in specs.items()},
+        "series": series,
+        "by_arm": by_arm,
     }
 
 
@@ -669,6 +846,19 @@ def _files(service: Service, who: Grant, args: dict[str, Any]) -> Any:
                         "stored": service.blobs.has(ref.sha256),
                     }
                 )
+        if state.metrics_log is not None:
+            mref = blob(state.metrics_log)
+            entries.append(
+                {
+                    "job": job_key,
+                    "output": "metrics",
+                    "path": "metrics.jsonl",
+                    "kind": "metrics",
+                    "sha256": mref.sha256,
+                    "size": mref.size,
+                    "stored": service.blobs.has(mref.sha256),
+                }
+            )
         if state.checkpoint is not None and (raw_ck := state.checkpoint.get("blob")):
             ref = blob(raw_ck)
             step = state.checkpoint.get("step")

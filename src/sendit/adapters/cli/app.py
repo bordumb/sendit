@@ -543,6 +543,14 @@ def status(
     run: RunName = "",
     all_: Annotated[bool, typer.Option("--all", "-a", help="List every run")] = False,
     peek: Annotated[bool, typer.Option(help="Show a confirm run's scores early")] = False,
+    watch: Annotated[
+        bool,
+        typer.Option("--watch", "-w", help="Refresh live until the run finishes"),
+    ] = False,
+    interval: Annotated[
+        float,
+        typer.Option("--interval", help="Refresh interval in seconds for --watch"),
+    ] = 2.0,
     json_: Json = False,
 ) -> None:
     """Show a run's jobs and machines, or list all runs."""
@@ -568,6 +576,9 @@ def status(
             return
         if peek:
             client.call("peek", run=run)
+        if watch:
+            _watch_status(client, run, interval=max(0.2, interval), json_=json_)
+            return
         found = client.status(run)
     if json_:
         show.data(found)
@@ -575,14 +586,117 @@ def status(
         show.run_status(found)
 
 
+def _watch_status(client: Client, run: str, *, interval: float, json_: bool) -> None:
+    """Poll `status` until completion: live in-place Rich dashboard on TTY, plain lines otherwise."""
+    import time as _time
+
+    found = client.status(run)
+    run_id = found["run"]
+    if json_:
+        show.data(found)
+        while found.get("active"):
+            _time.sleep(interval)
+            found = client.status(run_id)
+            show.data(found)
+        return
+    if not sys.stdout.isatty():
+        last_line = ""
+        while True:
+            line = show.run_line(found)
+            if line != last_line:
+                show.say(line)
+                last_line = line
+            if not found.get("active"):
+                show.run_status(found)
+                return
+            _time.sleep(interval)
+            found = client.status(run_id)
+    from rich.live import Live
+
+    with Live(show.render_status(found), console=show.out, refresh_per_second=2) as live:
+        while found.get("active"):
+            _time.sleep(interval)
+            found = client.status(run_id)
+            live.update(show.render_status(found))
+
+
+@app.command()
+def metrics(
+    run: RunName = "",
+    metric: Annotated[
+        list[str] | None,
+        typer.Option("--metric", "-m", help="Filter to one or more metric names"),
+    ] = None,
+    group: Annotated[
+        str | None,
+        typer.Option("--group", "-g", help="Filter to a metric group or namespace prefix"),
+    ] = None,
+    arm: Annotated[str | None, typer.Option("--arm", help="Filter to one arm")] = None,
+    seed: Annotated[int | None, typer.Option("--seed", help="Filter to one seed")] = None,
+    job: Annotated[str | None, typer.Option("--job", "-j", help="Only this job key or ID prefix")] = None,
+    sparkline: Annotated[
+        bool, typer.Option("--sparkline", help="Show per-job Unicode sparklines")
+    ] = False,
+    full: Annotated[
+        bool, typer.Option("--full", help="Load full-resolution history from metrics.jsonl")
+    ] = False,
+    format_: Annotated[
+        str, typer.Option("--format", help="Output format: text, csv, or json")
+    ] = "text",
+    peek: Annotated[bool, typer.Option(help="Show a confirm run's hidden metrics early")] = False,
+    json_: Json = False,
+) -> None:
+    """Inspect live or completed metric histories across arms and seeds."""
+    fmt = "json" if json_ else format_.lower()
+    if fmt not in ("text", "csv", "json"):
+        raise ConfigError(f"unknown format {format_!r}. Choose text, csv, or json")
+    with Client() as client:
+        if peek:
+            client.call("peek", run=run)
+        found = client.call(
+            "metrics",
+            run=run,
+            metrics=list(metric or ()),
+            group=group,
+            arm=arm,
+            seed=seed,
+            job=job,
+            full=full,
+        )
+    show.metrics_table(found, sparkline_flag=sparkline, format_name=fmt)
+
+
 @app.command()
 def logs(
     run: RunName = "",
     job: Annotated[str | None, typer.Argument(help="Job key or the start of its ID")] = None,
     follow_: Annotated[bool, typer.Option("--follow", "-f", help="Keep printing")] = False,
+    events: Annotated[
+        bool, typer.Option("--events", help="Print discrete ctx['event'] milestones instead of logs")
+    ] = False,
     json_: Json = False,
 ) -> None:
-    """Print what jobs wrote."""
+    """Print what jobs wrote, or discrete milestone events with --events."""
+    if events:
+        with Client() as client:
+            found = client.call("logs", run=run, job=job)
+        items = found.get("events") or []
+        if json_:
+            show.data(items)
+            return
+        if not items:
+            show.say("No milestone events recorded.")
+            return
+        rows = [
+            (
+                ev["job"],
+                ev["name"],
+                " ".join(f"{k}={v}" for k, v in (ev.get("data") or {}).items()),
+            )
+            for ev in items
+        ]
+        show.table(("Job", "Event", "Data"), rows)
+        return
 
     def say(line: dict[str, Any]) -> None:
         if json_:

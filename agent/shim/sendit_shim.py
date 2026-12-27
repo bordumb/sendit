@@ -337,19 +337,121 @@ class Agent:
             raise OSError("checkpoint was not saved: %s" % self._save_error)
 
 
+def _clean_values(values, prefix="log"):
+    cleaned = {}
+    has_non_finite = False
+    for name, value in dict(values).items():
+        value = plain(value, "%s.%s" % (prefix, name))
+        if isinstance(value, float) and not math.isfinite(value):
+            value = str(value)
+            has_non_finite = True
+        cleaned[str(name)] = value
+    return cleaned, has_non_finite
+
+
 def build_context(order, agent, rank):
     main = rank["rank"] == 0
+    metrics_path = os.path.join(order["scratch_dir"], "metrics.jsonl")
+    live_interval = float(os.environ.get("SENDIT_LIVE_INTERVAL", "2.0"))
+    state = {
+        "calls": 0,
+        "last_wire": 0.0,
+        "last_phase": None,
+        "last_total": None,
+        "pending": None,
+    }
 
-    def log(values, step=None):
+    def _write_jsonl(entry):
+        try:
+            with open(metrics_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, allow_nan=False) + "\n")
+        except OSError:
+            pass
+
+    def _flush_pending():
+        pending = state["pending"]
+        if pending is None:
+            return
+        state["pending"] = None
+        state["last_wire"] = time.monotonic()
+        agent.send(**pending)
+
+    def _send_live(msg, *, urgent=False):
+        now = time.monotonic()
+        state["calls"] += 1
+        should_send = (
+            urgent
+            or state["calls"] <= 64
+            or (now - state["last_wire"]) >= live_interval
+        )
+        if should_send:
+            state["pending"] = None
+            state["last_wire"] = now
+            agent.send(**msg)
+        else:
+            state["pending"] = msg
+
+    def log(values, step=None, total=None, phase=None):
         if not main:
             return
-        cleaned = {}
-        for name, value in dict(values).items():
-            value = plain(value, "log.%s" % name)
-            if isinstance(value, float) and not math.isfinite(value):
-                value = str(value)
-            cleaned[str(name)] = value
-        agent.send(type="metric", step=None if step is None else int(step), values=cleaned)
+        cleaned, has_non_finite = _clean_values(values, "log")
+        step_i = None if step is None else int(step)
+        total_i = None if total is None else int(total)
+        phase_s = None if phase is None else str(phase)
+        record = {"time": time.time(), "step": step_i, "values": cleaned}
+        if total_i is not None:
+            record["total"] = total_i
+        if phase_s is not None:
+            record["phase"] = phase_s
+        _write_jsonl(record)
+        phase_changed = phase_s is not None and phase_s != state["last_phase"]
+        total_changed = total_i is not None and total_i != state["last_total"]
+        if phase_s is not None:
+            state["last_phase"] = phase_s
+        if total_i is not None:
+            state["last_total"] = total_i
+        msg = {"type": "metric", "step": step_i, "values": cleaned}
+        if total_i is not None:
+            msg["total"] = total_i
+        if phase_s is not None:
+            msg["phase"] = phase_s
+        done_step = step_i is not None and total_i is not None and step_i >= total_i
+        _send_live(msg, urgent=has_non_finite or phase_changed or total_changed or done_step)
+
+    def progress(step, total=None, phase=None):
+        if not main:
+            return
+        step_i = int(step)
+        total_i = None if total is None else int(total)
+        phase_s = None if phase is None else str(phase)
+        record = {"time": time.time(), "step": step_i}
+        if total_i is not None:
+            record["total"] = total_i
+        if phase_s is not None:
+            record["phase"] = phase_s
+        _write_jsonl(record)
+        phase_changed = phase_s is not None and phase_s != state["last_phase"]
+        total_changed = total_i is not None and total_i != state["last_total"]
+        if phase_s is not None:
+            state["last_phase"] = phase_s
+        if total_i is not None:
+            state["last_total"] = total_i
+        msg = {"type": "progress", "step": step_i}
+        if total_i is not None:
+            msg["total"] = total_i
+        if phase_s is not None:
+            msg["phase"] = phase_s
+        done_step = total_i is not None and step_i >= total_i
+        _send_live(msg, urgent=phase_changed or total_changed or done_step)
+
+    def event(name, data=None):
+        if not main:
+            return
+        name_s = str(name)
+        cleaned, _ = _clean_values(data or {}, "event.%s" % name_s)
+        _write_jsonl({"time": time.time(), "event": {"name": name_s, "data": cleaned}})
+        _flush_pending()
+        agent.send(type="event", name=name_s, data=cleaned)
 
     every_steps = order.get("checkpoint_every_steps")
     stop_at = order.get("checkpoint_stop_at")
@@ -403,13 +505,15 @@ def build_context(order, agent, rank):
     context.update(
         resume_phase=order.get("resume_phase", ""),
         log=log,
+        progress=progress,
+        event=event,
         checkpoint_due=checkpoint_due,
         stopping=stopping,
         save_checkpoint=save_checkpoint,
         checkpoint=helper,
         distributed=rank,
     )
-    return context
+    return context, _flush_pending
 
 
 def rank_details(order):
@@ -466,15 +570,17 @@ def main():
     if order.get("code_dir"):
         sys.path.insert(0, order["code_dir"])
     os.chdir(order["scratch_dir"])
+    flush_live = lambda: None  # noqa: E731
     try:
         refuse_forbidden(order)
         function = load(order["entrypoint"])
-        context = build_context(order, agent, rank)
+        context, flush_live = build_context(order, agent, rank)
         result = function(context)
         if inspect.iscoroutine(result):
             import asyncio
 
             result = asyncio.run(result)
+        flush_live()
         result = plain({} if result is None else result)
         problem = None
         if not isinstance(result, dict):
@@ -497,6 +603,10 @@ def main():
             agent.send(type="result", result=result)
         return 0
     except BaseException as error:  # The agent must hear about every way of failing.
+        try:
+            flush_live()
+        except Exception:
+            pass
         text = traceback.format_exc()
         print(text, file=sys.stderr, flush=True)
         agent.send(

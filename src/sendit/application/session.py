@@ -17,6 +17,7 @@ from typing import Any
 from ..domain.wire import AgentEvent, AgentHello
 from ..ports.nodes import LinkError, NodeLink, NodeLinkPort, NodeReport, StaleCoordinatorError
 from ..ports.storage import BlobStorePort
+from .live import node_live_from_heartbeat
 
 HEARTBEAT_WINDOW = 12.0
 _TRANSFER_ATTEMPTS = 3
@@ -81,6 +82,7 @@ class NodeSession:
         self.hello: AgentHello | None = None
         self._last_heard = self._clock()
         self.lease_left: float | None = None
+        self.live: dict[str, Any] = {}
         self.deposed = False
         self.problem = ""
         self._thread = threading.Thread(target=self._work, daemon=True, name=f"node-{self.name}")
@@ -178,6 +180,9 @@ class NodeSession:
             self.lease_left = link.lease_left
         self._last_heard = max(self._last_heard, link.last_heard)
         self.lease_left = link.lease_left
+        hb = getattr(link, "heartbeat", None)
+        if isinstance(hb, dict) and hb:
+            self.live = node_live_from_heartbeat(hb, time.time())
 
     def _staging_dir(self) -> Path | None:
         root = self._blobs.local_root

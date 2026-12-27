@@ -58,6 +58,7 @@ class CommandLink:
         self._errors: deque[bytes] = deque(maxlen=20)
         self.last_heard = self._clock()
         self.lease_left = 0.0
+        self.heartbeat: dict[str, Any] = {}
         threading.Thread(target=self._listen, args=(self._process.stdout,), daemon=True).start()
         threading.Thread(target=self._collect, args=(self._process.stderr,), daemon=True).start()
         try:
@@ -120,6 +121,7 @@ class CommandLink:
                 self.replaced = True
             elif "heartbeat" in message:
                 self.lease_left = message["lease_left"]
+                self.heartbeat = dict(message)
             self._state.notify_all()
 
     def call(self, op: str, args: dict[str, Any] | None = None, timeout: float = 60.0) -> Any:

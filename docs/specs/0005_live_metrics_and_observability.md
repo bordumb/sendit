@@ -1,6 +1,6 @@
 # 0005 · Live metrics, custom metrics & observability
 
-- **Status:** Draft (2026-12-27). Proposed design; not yet built.
+- **Status:** Built (2026-12-27). `[metrics.<name>]` schema, `ctx["progress"]`/`ctx["event"]` + full-resolution `metrics.jsonl`, bounded `JobState.live` & `NodeInfo.live`, `visible_live` confirm anti-peeking, `abort_above`/`abort_below` guards, live `status` / `status --watch`, `logs --events`, and `sendit metrics` implemented and verified.
 - **Scope:** Holistic live visibility into running experiments — progress, custom user metrics, training health, hardware efficiency, and terminal/programmatic UX — without breaking scientific rigor or bloating the coordinator.
 - **Builds on:** [0001](0001_initial_spec.md) (`ctx["log"]`, live events, tracker adapters) and [0002](0002_scientific_rigor.md) (`scores_hidden`, confirm anti-peeking, full ledger).
 
