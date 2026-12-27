@@ -9,6 +9,7 @@ from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
+from .evidence import Correction
 from .primitives import (
     CallableRef,
     Command,
@@ -248,11 +249,24 @@ class Claim(DomainModel):
     unit: Literal["seed", "item"] = "seed"
     min_effect: PositiveFloat
     test: str = "sign-flip"
+    correction: Correction = Field(default=Correction.PRIMARY, strict=False)
+    primary: Name | None = None
 
     @model_validator(mode="after")
     def _distinct_arms(self) -> Self:
         _unique((self.treatment, *self.baselines), f"arm in claim {self.name!r}")
+        if self.primary is not None and self.primary not in self.baselines:
+            raise ValueError(f"claim {self.name!r}: primary must be one of its baselines")
+        if self.primary is not None and self.correction is not Correction.PRIMARY:
+            raise ValueError(f"claim {self.name!r}: primary needs correction = 'primary'")
         return self
+
+    @property
+    def main_rival(self) -> str | None:
+        """The baseline that decides the claim, if one alone does and it is known."""
+        if self.correction is not Correction.PRIMARY:
+            return None
+        return self.baselines[0] if len(self.baselines) == 1 else self.primary
 
 
 class Tuning(DomainModel):
