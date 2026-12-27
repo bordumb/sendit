@@ -112,6 +112,28 @@ class SqliteLedger:
                 raise
         return Entry.model_validate({**fields, "hash": sealed})
 
+    def load(self, entries: Iterable[Entry]) -> None:
+        """Fill an empty ledger with entries restored from a copy.
+
+        Raises:
+            ValueError: If the ledger already has entries.
+        """
+        rows = [
+            (
+                *(entry.seq, entry.time, entry.type.value, entry.study, entry.run),
+                json.dumps(entry.actor.model_dump(mode="json"), sort_keys=True),
+                json.dumps(entry.data, sort_keys=True),
+                *(entry.prev, entry.hash),
+            )
+            for entry in entries
+        ]
+        with self._lock:
+            if self._db.execute("SELECT 1 FROM entries LIMIT 1").fetchone():
+                raise ValueError("this ledger is not empty")
+            self._db.execute("BEGIN IMMEDIATE")
+            self._db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            self._db.execute("COMMIT")
+
     def entries(
         self,
         *,
@@ -150,6 +172,12 @@ class SqliteLedger:
                     "hash": sealed,
                 }
             )
+
+    def tail(self, count: int) -> list[Entry]:
+        """Return the newest entries, oldest first."""
+        with self._lock:
+            row = self._db.execute("SELECT MAX(seq) FROM entries").fetchone()
+        return list(self.entries(after=max(0, (row[0] or 0) - count)))
 
     def claim_epoch(self, at_least: int = 0) -> int:
         """Raise and return the number that says which coordinator is in charge."""

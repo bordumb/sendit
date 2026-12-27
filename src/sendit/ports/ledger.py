@@ -49,6 +49,10 @@ class LedgerPort(Protocol):
         """Return `(position, job_id, attempt, text)` rows."""
         ...
 
+    def tail(self, count: int) -> list[Entry]:
+        """Return the newest entries, oldest first."""
+        ...
+
     def get_cursor(self, name: str) -> int:
         """Return the last agent event handled for a machine."""
         ...

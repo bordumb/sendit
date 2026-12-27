@@ -118,9 +118,12 @@ class RunKeeper:
         settings: Settings,
         epoch: int,
         programs: CompiledPrograms,
+        *,
+        resumed: bool = False,
     ) -> None:
         """Pick up a run, new or half finished."""
         self.run = run
+        self._resumed = resumed
         self._tools = tools
         self._settings = settings
         self._epoch = epoch
@@ -145,6 +148,8 @@ class RunKeeper:
         self._sold_out: dict[int, tuple[float, float]] = {}
         self._dry_since: float | None = None
         self._last_refusal = ""
+        # Machines that arrived after a restart, before anyone sent the secrets again.
+        self._lacking: set[str] = set()
         self._no_more_coming = False
         self._order = {job_id: index for index, job_id in enumerate(run.jobs)}
         self._deadline_cost = self._chain_lengths()
@@ -175,6 +180,11 @@ class RunKeeper:
         """What the run is waiting for, in plain words."""
         if self._note:
             return self._note
+        if self._lacking:
+            names = ", ".join(self.run.document.secrets.names)
+            return f"waiting for secrets ({names}). Run: sendit attach {self.run.id}"
+        if self.run.settled:
+            return "releasing machines" if self.run.live_nodes() else ""
         problems = [s.problem for s in self._sessions.values() if s.problem]
         return problems[0] if problems and not self._usable() else ""
 
@@ -244,7 +254,9 @@ class RunKeeper:
                 self._take_reports(future.result(), now)
         live = [n.name for n in self.run.live_nodes()]
         waiting = any(n.status is not NodeStatus.READY for n in self.run.live_nodes())
-        pause = self._settings.poll_seconds * (1 if waiting else 3)
+        # Asking a cloud too often gets us refused. Asking this computer costs nothing.
+        often = self._settings.poll_seconds if self._traits.paid else 0.2
+        pause = often * (1 if waiting else 3)
         if live and self._describing is None and time.monotonic() - self._described_at >= pause:
             self._described_at = self._describe_began = time.monotonic()
             self._describing = self._pool.submit(self._provider.describe, live)
@@ -327,7 +339,10 @@ class RunKeeper:
             session.do("renew", {"seconds": self.run.lease_ends - self._tools.clock()})
         names = self.run.document.secrets.names
         if names:
-            session.do("secrets", self._tools.vault.get(self.run.id, names))
+            known = self._tools.vault.get(self.run.id, names)
+            session.do("secrets", known)
+            if self._resumed and len(known) < len(names) and not node.usable:
+                self._lacking.add(node.name)
         if node.usable:
             # After a restart, repeat orders that may never have arrived. Agents ignore repeats.
             for state in self.run.jobs.values():
@@ -602,7 +617,10 @@ class RunKeeper:
         return {
             node.name: node
             for node in self.run.nodes.values()
-            if node.usable and node.name in self._sessions and self._sessions[node.name].healthy
+            if node.usable
+            and node.name not in self._lacking
+            and node.name in self._sessions
+            and self._sessions[node.name].healthy
         }
 
     def _chain_lengths(self) -> dict[str, int]:
@@ -984,6 +1002,15 @@ class RunKeeper:
 
     # Requests from people
 
+    def give_secrets(self) -> None:
+        """Hand the run's secrets to every machine it already has."""
+        names = self.run.document.secrets.names
+        known = self._tools.vault.get(self.run.id, names)
+        for session in self._sessions.values():
+            session.do("secrets", known)
+        if len(known) == len(names):
+            self._lacking.clear()
+
     def cancel(self, job_ids: Iterable[str], reason: str, actor: Actor) -> None:
         """Stop chosen jobs, or the whole run when none are named."""
         chosen = list(job_ids)
@@ -1023,6 +1050,8 @@ class RunKeeper:
 
     def reuse(self) -> None:
         """Skip jobs whose result is already saved, and find checkpoints to resume from."""
+        if self.run.submission.purpose == "smoke":
+            return  # The point is to measure, so everything runs.
         for state in self.run.jobs.values():
             if state.status is not JobStatus.WAITING or state.attempt:
                 continue
@@ -1131,7 +1160,7 @@ class Coordinator:
         for entry in tools.ledger.entries(types=[EntryType.COMPILED_SAVED]):
             self._programs.known[entry.data["key"]] = blob(entry.data["blob"])
         self._keepers = {
-            run.id: RunKeeper(run, tools, settings, epoch, self._programs)
+            run.id: RunKeeper(run, tools, settings, epoch, self._programs, resumed=True)
             for run in self.runs.values()
             if run.active
         }
@@ -1215,6 +1244,13 @@ class Coordinator:
         """Add jobs to a running plan."""
         with self._lock:
             return self._keeper(run_id).add_jobs(jobs, because, actor)
+
+    def give_secrets(self, run_id: str, values: Mapping[str, str]) -> None:
+        """Take secret values for a run and pass them to its machines."""
+        with self._lock:
+            self.tools.vault.put(run_id, values)
+            if run_id in self._keepers:
+                self._keepers[run_id].give_secrets()
 
     def _keeper(self, run_id: str) -> RunKeeper:
         if run_id not in self.runs:
