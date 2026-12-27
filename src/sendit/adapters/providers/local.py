@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ...domain.target import Target
-from ...ports.nodes import NodeReport, NodeRequest, NodeState, Protections
+from ...ports.nodes import NodeReport, NodeRequest, NodeState, Offer, Protections
 from ..agent.binary import agent_binary
 from ..files import write_atomic
 
@@ -39,6 +39,10 @@ class LocalProvider:
             enforces_isolation=True,
             shared_store=self._store is not None,
         )
+
+    def offers(self, target: Target) -> tuple[Offer, ...]:
+        """Local machines are free and always there."""
+        return tuple(Offer(gpus=size, hourly_usd=0.0, stock="high") for size in target.sizes)
 
     def request(self, request: NodeRequest) -> None:
         """Start an agent for each name."""

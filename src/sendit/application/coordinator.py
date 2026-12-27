@@ -28,7 +28,7 @@ from ..ports.nodes import (
     NodeReport,
     NodeRequest,
     NodeState,
-    NoStockError,
+    NotCreatedError,
 )
 from ..ports.secrets import SealedDataPort, SecretVault
 from ..ports.storage import BlobStorePort
@@ -144,6 +144,7 @@ class RunKeeper:
         self._resent: set[str] = set()
         self._sold_out: dict[int, tuple[float, float]] = {}
         self._dry_since: float | None = None
+        self._last_refusal = ""
         self._no_more_coming = False
         self._order = {job_id: index for index, job_id in enumerate(run.jobs)}
         self._deadline_cost = self._chain_lengths()
@@ -224,8 +225,12 @@ class RunKeeper:
                 continue
             del self._asking[names]
             error = future.exception()
-            if isinstance(error, NoStockError):
-                self._nothing_in_stock(error)
+            if isinstance(error, NotCreatedError):
+                for name, reason in error.refused.items():
+                    text = f"could not start: {reason}"
+                    self._retire(EntryType.NODE_REJECTED, name, text)
+                if error.sold_out:
+                    self._nothing_in_stock(error.sold_out)
             elif error is not None:
                 for name in names:
                     self._retire(EntryType.NODE_REJECTED, name, f"could not start: {error}")
@@ -244,12 +249,13 @@ class RunKeeper:
             self._described_at = self._describe_began = time.monotonic()
             self._describing = self._pool.submit(self._provider.describe, live)
 
-    def _nothing_in_stock(self, error: NoStockError) -> None:
+    def _nothing_in_stock(self, sold_out: Mapping[str, str]) -> None:
         now = time.monotonic()
         self._dry_since = self._dry_since or now
-        for name in error.names:
+        for name, reason in sold_out.items():
+            self._last_refusal = reason
             gpus = self.run.nodes[name].gpus
-            self._retire(EntryType.NODE_REJECTED, name, f"out of stock: {error}", no_stock=True)
+            self._retire(EntryType.NODE_REJECTED, name, f"out of stock: {reason}", no_stock=True)
             until, pause = self._sold_out.get(gpus, (0.0, 0.0))
             if until <= now:
                 pause = min(300.0, max(self._settings.stock_retry, pause * 2))
@@ -542,11 +548,13 @@ class RunKeeper:
         text = f"nothing in stock ({what or 'no machines'})"
         if dry < target.wait_for_stock:
             again = min(until for until, _ in self._sold_out.values()) - now
-            self._note = f"{text}, trying again in {max(1, round(again))}s"
+            again = max(1, round(again))
+            self._note = f"{text}, trying again in {again}s. Last answer: {self._last_refusal}"
             return
         self._no_more_coming = True
         if not active:
-            self._give_up(f"{text} for {format_duration(target.wait_for_stock)}")
+            waited = format_duration(target.wait_for_stock)
+            self._give_up(f"{text} for {waited}. Last answer: {self._last_refusal}")
 
     def _give_up(self, reason: str) -> None:
         self.record(EntryType.BUDGET_DRAIN, {"reason": reason})

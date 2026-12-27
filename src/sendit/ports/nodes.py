@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from typing import Any, Protocol
 
@@ -56,13 +56,33 @@ class Protections(DomainModel):
     shared_store: bool = False
 
 
-class NoStockError(RuntimeError):
+class Offer(DomainModel):
+    """Price and stock for one machine size, as the provider reports them right now."""
+
+    gpus: int
+    hourly_usd: float | None = None
+    stock: str = "unknown"
+    detail: str = ""
+
+
+class NotCreatedError(RuntimeError):
+    """Some of the requested machines were not created. The others were."""
+
+    def __init__(
+        self, refused: Mapping[str, str] | None = None, sold_out: Mapping[str, str] | None = None
+    ) -> None:
+        """Give the reason for each machine, apart for those that were only out of stock."""
+        self.refused = dict(refused or {})
+        self.sold_out = dict(sold_out or {})
+        super().__init__(next(iter([*self.refused.values(), *self.sold_out.values()]), "failed"))
+
+
+class NoStockError(NotCreatedError):
     """The provider has none of these machines right now, and created nothing for them."""
 
     def __init__(self, names: Sequence[str], detail: str = "") -> None:
         """Say which of the requested machines were not created."""
-        super().__init__(detail or "out of stock")
-        self.names = tuple(names)
+        super().__init__(sold_out=dict.fromkeys(names, detail or "out of stock"))
 
 
 class AllocationPort(Protocol):
@@ -72,13 +92,17 @@ class AllocationPort(Protocol):
         """Say what this provider can and cannot enforce."""
         ...
 
+    def offers(self, target: Target) -> tuple[Offer, ...]:
+        """Report price and stock for each allowed size. Empty when a provider cannot say."""
+        ...
+
     def request(self, request: NodeRequest) -> None:
         """Ask for machines and return without waiting. Repeating a name is harmless.
 
         The target always names one exact machine size.
 
         Raises:
-            NoStockError: Names the machines that could not be created. Others were.
+            NotCreatedError: Gives a reason for each machine that was not created.
         """
         ...
 
