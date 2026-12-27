@@ -677,7 +677,7 @@ These cost money, so a person starts them. None has been run yet.
 - **Host identity.** Each machine's SSH host key is recorded at first contact and must match afterwards. Turning host checks off is not allowed
 - **Secrets.** Study files list names only. Values come from the environment or system keychain, go to the agent over the encrypted link, live in memory and are masked in logs. They never enter a plan, ledger, job ID or code bundle
 - **Provider keys never reach a job machine.** Teardown from inside uses machine shutdown, not a cloud API key
-- **The coordinator is the most sensitive part,** because it holds provider and store credentials. `coordinator up` copies only the ones listed in `sendit.toml`, and `doctor` warns when a key is broader than needed, where the provider lets us check
+- **The coordinator is the most sensitive part,** because it holds provider and store credentials. `coordinator up` copies only the ones listed in `sendit.toml`
 - **Coordinator tokens** can be read-only, submit with a spending limit, or admin. They can expire and be revoked, and only a hash is stored. All traffic uses TLS or an SSH tunnel
 - **Storage links** are short-lived and limited to one run
 - **Code bundles** are scanned for likely secrets and unexpected data files before upload
@@ -780,3 +780,5 @@ Everything above is tested on macOS against pretend services. These have not bee
 - Any real SSH server, S3 bucket, MLflow server or W&B account
 - The agent running on Linux. It is built for x86-64 and ARM, and only the macOS build has run
 - JAX and PyTorch jobs, including the compiler cache with a real compiler
+
+One thing is not built: `doctor` cannot tell when a provider key allows more than `sendit` needs. Give it a limited key yourself.

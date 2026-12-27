@@ -11,7 +11,7 @@ from sendit.application.history import History, Read
 from sendit.application.labels import labels
 from sendit.application.report import make_case
 from sendit.domain.jobs import DataPart, JobKind
-from sendit.domain.ledger import SYSTEM
+from sendit.domain.ledger import SYSTEM, EntryType
 from sendit.domain.study import Reference, Resources
 
 
@@ -21,7 +21,7 @@ def finished(tmp_path_factory):
     found.tune()
     found.seal()
     found.freeze()
-    found.confirm()
+    found.confirmed = found.confirm()
     found.history = History.read("memory", found.entries())
     yield found
     found.close()
@@ -179,3 +179,35 @@ def test_a_claim_about_items_says_it_covers_one_set_of_models(finished):
         return case
 
     assert "One set of trained models" in look(finished, case=only_items)
+
+
+def test_arms_take_turns_over_time(finished):
+    plan = finished.history.plans[finished.history.order[-1]].plan
+    started = [
+        entry.data["job_id"]
+        for entry in finished.entries(EntryType.ATTEMPT_STARTED)
+        if entry.run == finished.confirmed["run"]
+    ]
+    jobs = {job.id: job for job in plan.jobs}
+    order = [jobs[i] for i in started if jobs[i].stage == "train"]
+    pairs = [job for job in order if job.kind is not JobKind.REPEAT]
+    # Each group of three neighbours is one seed with every arm, so slow drift hits all arms.
+    for start in range(0, len(pairs), 3):
+        group = pairs[start : start + 3]
+        assert len({job.seed for job in group}) == 1
+        assert {job.arm for job in group} == {"slot", "lfu", "h2o"}
+
+
+def test_the_authors_own_summary_adds_and_never_replaces(finished):
+    (finished.root / "src/lab/words.py").write_text(
+        "def tell(report):\n"
+        "    report['claims'].clear()\n"
+        "    return 'My view of ' + str(report['runs']['confirm']['planned']) + ' jobs'\n"
+    )
+    finished.edit("[study]", '[study]\nsummarizer = "lab.words:tell"')
+    report = finished.report()
+    text = finished.client.analysis(finished.study, report)
+    assert text == f"My view of {report['runs']['confirm']['planned']} jobs"
+    assert report["claims"], "the summarizer only gets a copy"
+    finished.edit("lab.words:tell", "lab.words:missing")
+    assert finished.client.analysis(finished.study, report).startswith("It failed:")
