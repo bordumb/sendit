@@ -196,6 +196,21 @@ def load(reference):
     return found
 
 
+def refuse_forbidden(order):
+    """An audit may not even have the experiment's frameworks installed."""
+    if order["stage"] != "audit":
+        return
+    import importlib.util
+
+    names = order["params"].get("forbidden_modules", ())
+    found = [name for name in names if importlib.util.find_spec(name) is not None]
+    if found:
+        raise ImportError(
+            "the audit environment has %s installed, which the audit must not use. "
+            "Set audit.lock to a lock file without it" % ", ".join(found)
+        )
+
+
 def main():
     agent = Agent(os.environ["SENDIT_SOCKET"])
     agent.send(type="hello", pid=os.getpid(), python=sys.version.split()[0])
@@ -208,6 +223,7 @@ def main():
         sys.path.insert(0, order["code_dir"])
     os.chdir(order["scratch_dir"])
     try:
+        refuse_forbidden(order)
         function = load(order["entrypoint"])
         context = build_context(order, agent, rank)
         result = function(context)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field
 
@@ -39,7 +39,7 @@ class Grant(DomainModel):
     role: Literal["read", "submit", "admin"] = "submit"
     max_usd: NonNegativeFloat | None = None
     expires: float | None = None
-    extra: tuple[Power, ...] = Field(default=(), strict=False)
+    extra: tuple[Annotated[Power, Field(strict=False)], ...] = ()
     token: Sha256 | None = None
 
     @property

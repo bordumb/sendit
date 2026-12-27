@@ -710,7 +710,7 @@ class RunKeeper:
                     text = f"no machine here can hold it: it needs {_words(need)}"
                     self.record(
                         EntryType.JOB_FAILED,
-                        {"job_id": state.job.id, "kind": "invalid_output", "message": text},
+                        {"job_id": state.job.id, "kind": "preflight", "message": text},
                     )
                 elif need.nodes > 1 and fitting >= need.nodes:
                     # Hold everything else back, or small jobs would keep it waiting forever.
@@ -1244,6 +1244,11 @@ class Coordinator:
         """Add jobs to a running plan."""
         with self._lock:
             return self._keeper(run_id).add_jobs(jobs, because, actor)
+
+    def note_fact(self, run_id: str, type: EntryType, data: dict[str, Any], actor: Actor) -> None:
+        """Add a fact about an active run, in order with its other entries."""
+        with self._lock:
+            self._keeper(run_id).record(type, data, actor)
 
     def give_secrets(self, run_id: str, values: Mapping[str, str]) -> None:
         """Take secret values for a run and pass them to its machines."""

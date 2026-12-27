@@ -33,6 +33,8 @@ def upload_code(
     wanted: list[Sequence[str]] = [s.include or document.code.include for s in document.stages]
     if document.evaluator is not None:
         wanted.append(document.evaluator.include or document.code.include)
+    if document.audit is not None:
+        wanted.append(document.audit.include or document.code.include)
     found: dict[str, BlobRef] = {}
     for include in wanted:
         files = collect_sources(root, include, document.code.allow_data)
@@ -49,8 +51,11 @@ def environment_build(
     name = document.environment.lock
     if name is None:
         return None
-    lock = project_root / name
-    version = document.environment.python
+    return lock_build(project_root / name, document.environment.python, blobs)
+
+
+def lock_build(lock: Path, version: str, blobs: BlobStorePort) -> EnvironmentBuild:
+    """Describe how a machine builds the environment in one lock file."""
     files = [SourceFile(lock.name, lock, executable=False)]
     if lock.name == "uv.lock":
         project = lock.parent / "pyproject.toml"
@@ -89,7 +94,7 @@ def build_submission(
         facts = gather_facts(document, project_root, sealed)
         plan = Compiler(document, facts).plan(selection)
     else:
-        plan = Plan(jobs=tuple(jobs), fixed=document.study.fixed)
+        plan = Plan(jobs=tuple(jobs), fixed=document.study.fixed or frozen is not None)
     paths = dataset_paths(document, project_root)
     for sha256 in {d.sha256 for job in plan.jobs for d in job.datasets if not d.sealed}:
         if not blobs.has(sha256):
@@ -111,4 +116,4 @@ def build_submission(
     )
 
 
-__all__ = ["SCORE_STAGE", "build_submission", "environment_build", "upload_code"]
+__all__ = ["SCORE_STAGE", "build_submission", "environment_build", "lock_build", "upload_code"]

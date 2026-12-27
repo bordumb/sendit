@@ -34,7 +34,7 @@ class Bench:
         self.blobs = blobs or LocalBlobStore(self.home / "store")
         self.ledger = SqliteLedger(self.home / "ledger.db")
         self.vault = MemoryVault()
-        self.sealed = SealedFiles(self.home / "keys.json", self.blobs)
+        self.sealed = SealedFiles(self.home / "keys.json")
         store = self.blobs.local_root if shared else None
         self.provider = provider or LocalProvider(self.home / "nodes", store)
         self.settings = settings

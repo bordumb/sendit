@@ -21,6 +21,7 @@ from ..domain.study import Mode
 from ..domain.target import Target
 from ..domain.wire import PROTOCOL
 from ..ports.nodes import AllocationPort
+from ..ports.statistics import StatisticsPort
 from .commits import CommitStore
 from .coordinator import Coordinator, RefusedError, commit_space
 from .reaper import Reaper, provider_key
@@ -73,6 +74,7 @@ class Service:
     stop: Callable[[str], None] = lambda reason: None
     unreachable: Callable[[], Mapping[str, str]] = dict
     copy: Callable[[], int] | None = None
+    find_test: Callable[[str], StatisticsPort] | None = None
     grants: dict[str, Grant] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -126,6 +128,12 @@ class Service:
         if power not in who.powers:
             raise self.refuse(who, what, power.value, study)
 
+    def test(self, name: str) -> StatisticsPort:
+        """Return a statistical test by the name a claim uses."""
+        if self.find_test is None:
+            raise RefusedError("this coordinator has no statistics")
+        return self.find_test(name)
+
     # Answering
 
     def call(self, who: Grant, name: str, args: dict[str, Any]) -> Any:
@@ -138,13 +146,20 @@ class Service:
         found = OPERATIONS.get(name)
         if found is None:
             raise RefusedError(f"this coordinator does not know the request {name!r}")
-        self.need(who, found.power, name.replace("_", " "))
+        self.need(who, found.power, name.replace("_", " "), self._study(args))
         try:
             return found.handler(self, who, args)
         except KeyError as exc:
             raise RefusedError(f"{name} needs {exc.args[0]!r}") from exc
         except ValidationError as exc:
             raise RefusedError(explain(exc)) from exc
+
+    def _study(self, args: Mapping[str, Any]) -> str:
+        """Find which study a request is about, so a refusal lands in its history."""
+        if isinstance(args.get("study"), str):
+            return args["study"]
+        run = self.coordinator.runs.get(str(args.get("run", "")))
+        return run.document.study.name if run else ""
 
     def run(self, run_id: str) -> RunState:
         """Return a run by its ID, or the newest one.
@@ -176,6 +191,20 @@ class Service:
                 continue
             total += _ceiling(run.submission) if run.active else run.spent(self.clock())
         return total
+
+    def need_budget(self, who: Grant, submission: Submission) -> None:
+        """Check a token's spending limit against what a run may cost.
+
+        Raises:
+            ForbiddenError: If the total could go over. The attempt is recorded.
+        """
+        if who.max_usd is None:
+            return
+        total = self.committed_usd(who) + _ceiling(submission)
+        if total > who.max_usd + 1e-9:
+            what = f"spend ${total:.2f} in total. Its limit is ${who.max_usd:.2f}"
+            study = submission.document.study.name
+            raise self.refuse(who, what, "higher max_usd", study)
 
 
 def _ceiling(submission: Submission) -> float:
@@ -292,7 +321,13 @@ def _entries(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     return found
 
 
-_TELLING = (EntryType.JOB_DONE, EntryType.METRICS, EntryType.JOB_REUSED)
+_TELLING = (
+    EntryType.JOB_DONE,
+    EntryType.JOB_REUSED,
+    EntryType.RANK_DONE,
+    EntryType.METRICS,
+    EntryType.NONDETERMINISM,
+)
 
 
 def run_hides(run: RunState) -> bool:
@@ -374,11 +409,7 @@ def _submit(service: Service, who: Grant, args: dict[str, Any]) -> Any:
         raise RefusedError(f"the study needs these secrets: {', '.join(missing)}")
     for check in SUBMIT_CHECKS:
         submission = check(service, who, submission)
-    if who.max_usd is not None:
-        total = service.committed_usd(who) + _ceiling(submission)
-        if total > who.max_usd + 1e-9:
-            what = f"spend ${total:.2f} in total. Its limit is ${who.max_usd:.2f}"
-            raise service.refuse(who, what, "higher max_usd", study)
+    service.need_budget(who, submission)
     run_id = service.coordinator.submit(submission, given)
     return {"run": run_id, "new": True}
 

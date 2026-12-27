@@ -31,6 +31,10 @@ class SecretVault(Protocol):
 class SealedDataPort(Protocol):
     """Encrypted test data whose keys never leave the coordinator, except to approved jobs."""
 
+    def keep(self, sha256: str, key: str, blob: BlobRef) -> None:
+        """Remember the key and the encrypted copy of a file."""
+        ...
+
     def encrypted(self, sha256: str) -> BlobRef | None:
         """Return the encrypted copy of a sealed file."""
         ...

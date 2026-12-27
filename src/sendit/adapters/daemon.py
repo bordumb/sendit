@@ -19,8 +19,8 @@ from pathlib import Path
 
 from ..application.coordinator import Coordinator, DeposedError, Settings, Tools
 from ..application.copies import LedgerCopies, read_claims, read_copy
-from ..application.operations import Service
 from ..application.reaper import provider_key
+from ..application.rigor import Service
 from ..application.state import NodeStatus
 from ..domain.access import Grant
 from ..domain.primitives import canonical_digest
@@ -29,6 +29,7 @@ from ..domain.target import Target
 from ..ports.hosts import HostSetup
 from ..ports.nodes import AllocationPort
 from ..ports.storage import BlobStorePort
+from . import statistics
 from .agent.link import CommandLinks, receive_bytes, send_bytes
 from .api.server import serve
 from .aws.keys import key_source
@@ -128,7 +129,7 @@ class Daemon:
                 self.private.restore()
             except (OSError, ValueError) as exc:
                 _log.warning("%s", exc)
-        sealed = SealedFiles(self.home.keys, self.blobs)
+        sealed = SealedFiles(self.home.keys)
         tools = Tools(
             ledger=self.ledger,
             blobs=self.blobs,
@@ -147,6 +148,7 @@ class Daemon:
             stop=self.end,
             copy=self.copy_now if self._copying else None,
             unreachable=self._unreachable,
+            find_test=statistics.find,
             about={"remote": self.remote, "ledger": self.home.id},
         )
         self.token = self.admin_token or secrets.token_urlsafe(32)

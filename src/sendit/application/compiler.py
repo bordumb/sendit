@@ -15,6 +15,7 @@ from .bundling import collect_sources, environment_digest, file_sha256, source_d
 EVAL_ALIAS = "eval"
 LABELS_ALIAS = "labels"
 SCORE_STAGE = "score"
+AUDIT_STAGE = "audit"
 
 
 class SealedDataError(PermissionError):
@@ -99,6 +100,8 @@ def gather_facts(
     found = {stage.name: software(stage.include or everything) for stage in document.stages}
     if document.evaluator is not None:
         found[SCORE_STAGE] = software(document.evaluator.include or everything)
+    if document.audit is not None:
+        found[AUDIT_STAGE] = software(document.audit.include or everything)
     data: dict[str, DataPieces] = {}
     for dataset in document.datasets:
         if dataset.sealed:
@@ -366,6 +369,7 @@ def pin_hardware(jobs: Iterable[Job], gpu_model: str) -> list[Job]:
 
 
 __all__ = [
+    "AUDIT_STAGE",
     "Compiler",
     "DataPieces",
     "Facts",

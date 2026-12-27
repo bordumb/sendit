@@ -14,8 +14,6 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from ..domain.jobs import BlobRef
-from ..ports.storage import BlobStorePort
-from .agent.binary import agent_binary
 from .files import write_atomic
 
 SCHEMES = ("env", "keychain", "file", "command")
@@ -126,38 +124,24 @@ class MemoryVault:
 
 
 class SealedFiles:
-    """Encrypts test data and keeps the keys in one private file beside the ledger."""
+    """Keeps the keys of encrypted test data in one private file beside the ledger."""
 
-    def __init__(self, path: Path, blobs: BlobStorePort) -> None:
-        """Remember where keys live. They are never copied to the store."""
+    def __init__(self, path: Path) -> None:
+        """Remember where keys live."""
         self._path = path
-        self._blobs = blobs
         self._lock = threading.Lock()
 
     def _load(self) -> dict[str, dict[str, object]]:
         return json.loads(self._path.read_text()) if self._path.is_file() else {}
 
-    def seal(self, plain: Path, sha256: str) -> BlobRef:
-        """Encrypt a file, store it and keep the key. Sealing twice changes nothing."""
-        existing = self.encrypted(sha256)
-        if existing is not None and self._blobs.has(existing.sha256):
-            return existing
-        program = agent_binary()
-        key = subprocess.run([program, "key"], capture_output=True, text=True, check=True)
-        output = self._path.parent / f".sealing-{sha256[:16]}"
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        output.unlink(missing_ok=True)
-        try:
-            command = [program, "seal", "--in", plain, "--out", output]
-            subprocess.run(command, input=key.stdout, text=True, capture_output=True, check=True)
-            ref = self._blobs.put_file(output)
-        finally:
-            output.unlink(missing_ok=True)
+    def keep(self, sha256: str, key: str, blob: BlobRef) -> None:
+        """Remember a key. A key already here is never replaced."""
         with self._lock:
             keys = self._load()
-            keys[sha256] = {"key": key.stdout.strip(), "blob": ref.model_dump(mode="json")}
-            write_atomic(self._path, json.dumps(keys).encode(), mode=0o600)
-        return ref
+            if sha256 not in keys:
+                keys[sha256] = {"key": key, "blob": blob.model_dump(mode="json")}
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(self._path, json.dumps(keys).encode(), mode=0o600)
 
     def encrypted(self, sha256: str) -> BlobRef | None:
         """Return the encrypted copy of a sealed file."""

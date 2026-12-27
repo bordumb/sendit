@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..domain.jobs import JobKind
+from ..domain.jobs import Job, JobKind
 from ..domain.study import Mode
 from .state import JobState, JobStatus, NodeInfo, RunState
 
@@ -24,12 +24,19 @@ def _is_score(name: str, secret: set[str]) -> bool:
     return any(name == metric or name.endswith(f".{metric}") for metric in secret)
 
 
+def _scores(run: RunState, job: Job) -> bool:
+    """Whether a job only makes scores. A repeated scoring job counts too."""
+    return job.kind is JobKind.SCORE or (
+        run.document.evaluator is not None and job.stage == "score"
+    )
+
+
 def visible_values(run: RunState, state: JobState) -> dict[str, Any]:
     """Return a job's numbers, without the scores that must stay hidden for now."""
     values = dict((state.result or {}).get("values", {}))
     if not scores_hidden(run):
         return values
-    if state.job.kind is JobKind.SCORE:
+    if _scores(run, state.job):
         return {}
     secret = _secret_names(run)
     return {name: value for name, value in values.items() if not _is_score(name, secret)}
@@ -39,7 +46,7 @@ def visible_text(run: RunState, state: JobState | None, text: str) -> str:
     """Return log text, without lines that mention a hidden score."""
     if not scores_hidden(run):
         return text
-    if state is not None and state.job.kind is JobKind.SCORE:
+    if state is not None and _scores(run, state.job):
         return ""
     secret = _secret_names(run)
     lines = [

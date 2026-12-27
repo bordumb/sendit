@@ -319,9 +319,10 @@ class AuditSpec(DomainModel):
     """An independent recomputation of the main metric."""
 
     entrypoint: CallableRef
+    include: tuple[RelativePath, ...] = ()
+    lock: RelativePath | None = None
     python: str | None = None
     forbidden_modules: tuple[str, ...] = ("jax", "torch")
-    workers: int = Field(default=4, ge=1, le=256)
     timeout: Seconds = 1800
     tolerance: NonNegativeFloat = 1e-9
 
@@ -380,6 +381,11 @@ class StudyDocument(DomainModel):
         return next(data for data in self.datasets if data.name == name)
 
     @property
+    def confirm_by_hand(self) -> bool:
+        """Whether somebody chose the confirm seeds."""
+        return self.confirm is not None and bool(self.confirm.seed_list)
+
+    @property
     def evaluated_stage(self) -> str | None:
         """Stage whose predictions the evaluator scores."""
         if self.evaluator is None:
@@ -432,6 +438,9 @@ class StudyDocument(DomainModel):
                 raise ValueError(f"claim {claim.name!r} names unknown arms {sorted(missing)}")
         if self.tuning is not None and not known:
             raise ValueError("[tuning] needs [[arms]]")
+        for name, table in (("score", self.evaluator), ("audit", self.audit)):
+            if table is not None and any(stage.name == name for stage in self.stages):
+                raise ValueError(f"sendit adds its own stage called {name!r}. Rename yours")
         if self.evaluator is not None:
             if self.evaluated_stage is None:
                 raise ValueError("set evaluator.stage to the stage that writes predictions")

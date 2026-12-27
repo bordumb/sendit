@@ -34,6 +34,7 @@ class JobKind(StrEnum):
     SCORE = "score"
     REPEAT = "repeat"
     CHECK = "check"
+    AUDIT = "audit"
 
 
 class BlobKind(StrEnum):
