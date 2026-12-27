@@ -24,7 +24,7 @@ from ..client import Client, NotReadyError, Report, Study
 from ..config import ConfigError
 from ..hosts.manage import HostManager, NoCoordinatorError
 from ..secrets import CredentialError
-from . import coordinator, show
+from . import coordinator, rigor, show
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -476,6 +476,7 @@ def need_coordinator(client: Client) -> None:
         manager.up()
 
 
+rigor.register(app)
 app.add_typer(
     coordinator.group,
     name="coordinator",

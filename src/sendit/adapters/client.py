@@ -5,18 +5,22 @@ This is also the Python interface: `from sendit import Client`.
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
-from ..application.compiler import DataPieces, Selection
+from ..application.checks import check_jobs
+from ..application.compiler import DataPieces, Selection, dataset_paths, gather_facts
 from ..application.forecast import Forecast, forecast
-from ..application.planning import build_submission
+from ..application.planning import build_submission, environment_build, lock_build, upload_code
+from ..application.plans import FrozenPlan, facts_view
 from ..application.submission import Submission
 from ..domain.jobs import Job
 from ..domain.ledger import Actor
@@ -24,9 +28,21 @@ from ..domain.placement import NodeShape
 from ..domain.primitives import format_duration, tuples
 from ..domain.study import Mode, StudyDocument
 from ..domain.target import Target
+from .anchors import open_anchor
 from .config import ConfigError, Settings, load_settings, load_study, load_target
 from .connect import Connection, connect
+from .files import write_atomic
 from .images import find_digest, pinned
+from .sealing import open_file, overlaps, parts, seal_file
+
+
+class PlanChangedError(PermissionError):
+    """The working files differ from the frozen plan."""
+
+    def __init__(self, message: str, changed: list[str]) -> None:
+        """Keep every difference."""
+        super().__init__(message)
+        self.changed = changed
 
 
 class NotReadyError(ValueError):
@@ -320,13 +336,221 @@ class Client:
             )
         warnings += self.connection.hello["warnings"]
 
-    def plan_confirm(self, study: Study, target: Target, **options: Any) -> Report:
-        """Plan the frozen confirm run."""
-        raise ConfigError(f"{study.path.name} has no frozen plan. Run: sendit freeze")
+    def facts(self, document: StudyDocument, root: Path) -> dict[str, Any]:
+        """Hash the working files, for the coordinator to plan with."""
+        return facts_view(gather_facts(document, root, self.sealed(document)))
 
-    def plan_tuning(self, study: Study, target: Target, **options: Any) -> Report:
-        """Plan equal tuning for every arm."""
-        raise ConfigError(f"{study.path.name} has no [tuning] table")
+    def frozen(self, document: StudyDocument) -> FrozenPlan | None:
+        """Return the plan in force."""
+        found = self.call("plan", study=document.study.name)
+        return None if found is None else FrozenPlan.model_validate(tuples(found["plan"]))
+
+    def plan_confirm(
+        self,
+        study: Study,
+        target: Target,
+        *,
+        max_usd: float | None = None,
+        request_id: str | None = None,
+    ) -> Report:
+        """Plan the frozen confirm run.
+
+        Raises:
+            ConfigError: If nothing is frozen, or the working files no longer match.
+        """
+        frozen = self.frozen(study.document)
+        if frozen is None:
+            raise ConfigError(f"{study.path.name} has no frozen plan. Run: sendit freeze")
+        changed = self.call(
+            "differences",
+            document=study.document.model_dump(mode="json"),
+            facts=self.facts(study.document, study.root),
+        )
+        if changed:
+            listed = "\n       ".join(changed[:20])
+            raise PlanChangedError(
+                f"the working files no longer match the frozen plan {frozen.id}:\n       {listed}"
+                "\n       Undo these changes, or run: sendit amend --reason '...'",
+                changed,
+            )
+        submission = build_submission(
+            frozen.document,
+            study.root,
+            target,
+            Selection(mode=Mode.CONFIRM),
+            blobs=self.connection.files,
+            python=self.python(target),
+            actor=Actor(name=self.connection.hello["you"]["name"]),
+            request_id=request_id or uuid.uuid4().hex,
+            max_usd=max_usd,
+            jobs=frozen.jobs,
+            frozen=frozen.id,
+        )
+        return self.report(submission)
+
+    def plan_tuning(
+        self,
+        study: Study,
+        target: Target,
+        *,
+        arms: Sequence[str] | None = None,
+        trials: int | None = None,
+        **options: Any,
+    ) -> Report:
+        """Plan equal tuning for every arm, continuing from what was already tried."""
+        found = self.call(
+            "tuning",
+            document=study.document.model_dump(mode="json"),
+            facts=self.facts(study.document, study.root),
+            arms=None if arms is None else list(arms),
+            trials=trials,
+        )
+        if not found:
+            raise ConfigError("there is nothing left to tune")
+        jobs = [Job.model_validate(tuples(raw)) for raw in found]
+        return self.plan(study, target, Selection(), jobs=jobs, purpose="tune", **options)
+
+    def plan_checks(self, study: Study, target: Target, **options: Any) -> Report:
+        """Plan the code checks."""
+        facts = gather_facts(study.document, study.root, self.sealed(study.document))
+        jobs = check_jobs(study.document, facts)
+        return self.plan(study, target, Selection(), jobs=jobs, purpose="check", **options)
+
+    # Freezing, sealing and reporting
+
+    def draft(self, study: Study, reason: str = "") -> dict[str, Any]:
+        """Draft a frozen plan, or a change to one. Nothing is fixed yet."""
+        document, files = study.document, self.connection.files
+        for sha256, path in dataset_paths(document, study.root).items():
+            files.put_file(path, expected=sha256)
+        code = upload_code(document, study.root, files)
+        environment = environment_build(document, study.root, files)
+        return self.call(
+            "draft",
+            document=document.model_dump(mode="json"),
+            facts=self.facts(document, study.root),
+            code={name: ref.model_dump(mode="json") for name, ref in code.items()},
+            environment=environment and environment.model_dump(mode="json"),
+            reason=reason,
+        )
+
+    def approve(self, study: Study, plan: str) -> dict[str, Any]:
+        """Freeze a drafted plan, and keep a readable copy beside the study file."""
+        found = self.call("approve", study=study.document.study.name, plan=plan)
+        self.copy_plan(study)
+        return found
+
+    def copy_plan(self, study: Study) -> Path | None:
+        """Write the frozen plan into the repository, for reading only."""
+        found = self.call("plan", study=study.document.study.name)
+        if found is None:
+            return None
+        note = "A copy for reading. The coordinator holds the real plan, and edits here do nothing"
+        path = study.path.with_suffix(".frozen.json")
+        write_atomic(path, (json.dumps({"note": note, **found}, indent=2) + "\n").encode())
+        return path
+
+    def anchor(self, study: Study, plan: Mapping[str, Any]) -> str | None:
+        """Publish the plan's hash with the service the study names, if it names one."""
+        spec = study.document.anchor
+        if spec is None or any(item["kind"] == spec.kind for item in plan["anchors"]):
+            return None
+        service, name = open_anchor(spec.kind, study.root, spec.options), plan["study"]
+        proof = service.publish(f"{name}/{plan['id']}", plan["digest"])
+        digest = plan["digest"]
+        self.call(
+            "anchored", study=name, plan=plan["id"], digest=digest, kind=spec.kind, proof=proof
+        )
+        return service.check(digest, proof)
+
+    def seal(self, study: Study, name: str) -> dict[str, Any]:
+        """Encrypt a dataset here, and give only the encrypted copy and its key away."""
+        dataset = study.document.dataset(name)
+        if not dataset.sealed:
+            raise ConfigError(f"add sealed = true to dataset {name!r} first")
+        if name in self.sealed(study.document):
+            return {"name": name, "new": False, "overlap": [], "files": []}
+        files = parts(dataset, study.root)
+        if missing := [str(path) for path in files.values() if not path.is_file()]:
+            raise ConfigError(f"there is no file at {', '.join(missing)}")
+        shared = [item.view() for item in overlaps(dataset, study.document, study.root)]
+        store = self.connection.files
+        pieces = {part: seal_file(path, store) for part, path in files.items()}
+        overlap = {
+            item["with"]: {"rows": item["rows"], "shared": item["shared"]} for item in shared
+        }
+        found = self.call(
+            "seal", study=study.document.study.name, name=name, pieces=pieces, overlap=overlap
+        )
+        return {**found, "overlap": shared, "files": [str(path) for path in files.values()]}
+
+    def unseal(self, study: Study, name: str, reason: str) -> list[Path]:
+        """End sealing for good, and put the files back if they were removed."""
+        found = self.call("unseal", study=study.document.study.name, name=name, reason=reason)
+        files = parts(study.document.dataset(name), study.root)
+        for part, sealed in found.items():
+            open_file(sealed, files[part], self.connection.files)
+        return list(files.values())
+
+    def analysis(self, study: Study, report: Mapping[str, Any]) -> str | None:
+        """Run the study's own summarizer on the report's numbers.
+
+        Its text is shown beside the report and never changes it.
+        """
+        name = study.document.study.summarizer
+        if name is None:
+            return None
+        module, _, function = name.partition(":")
+        root = study.root / (study.document.code.root if study.document.code else ".")
+        program = (
+            "import importlib,json,sys;sys.path.insert(0,sys.argv[1]);"
+            "f=getattr(importlib.import_module(sys.argv[2]),sys.argv[3]);"
+            "r=f(json.load(sys.stdin));"
+            "print(r if isinstance(r,str) else json.dumps(r,indent=2))"
+        )
+        command = [
+            *self.python(Target(backend="local")),
+            "-c",
+            program,
+            str(root),
+            module,
+            function,
+        ]
+        done = subprocess.run(
+            command, input=json.dumps(report), capture_output=True, text=True, timeout=600
+        )
+        return done.stdout.strip() if done.returncode == 0 else f"It failed: {done.stderr.strip()}"
+
+    def audit(
+        self,
+        study: Study,
+        target: Target,
+        *,
+        max_usd: float | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Start the independent audit of the confirm run."""
+        frozen = self.frozen(study.document)
+        if frozen is None:
+            raise ConfigError(f"{study.path.name} has no frozen plan. Run: sendit freeze")
+        spec, environment = frozen.document.audit, None
+        # Without a lock file the audit gets the standard library and nothing else.
+        python = (sys.executable if target.backend == "local" else "python3", "-I", "-S")
+        if spec is not None and spec.python is not None:
+            python = (spec.python,)
+        if spec is not None and spec.lock is not None:
+            version = frozen.document.environment.python
+            environment = lock_build(study.root / spec.lock, version, self.connection.files)
+        return self.call(
+            "audit",
+            study=study.document.study.name,
+            target=target.model_dump(mode="json"),
+            python=list(python),
+            environment=environment and environment.model_dump(mode="json"),
+            request_id=request_id or uuid.uuid4().hex,
+            max_usd=max_usd,
+            secrets=self.secrets(frozen.document),
+        )
 
     def sealed(self, document: StudyDocument) -> dict[str, DataPieces]:
         """Ask the coordinator about this study's sealed data."""
