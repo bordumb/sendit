@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from ..domain.jobs import BlobRef, Job, Plan
 from ..domain.ledger import Actor
@@ -87,12 +88,13 @@ def build_submission(
     jobs: Sequence[Job] | None = None,
     frozen: str | None = None,
     purpose: str = "run",
+    facts: Mapping[str, Any] | None = None,
     max_usd: float | None = None,
 ) -> Submission:
     """Compile a study and store everything its jobs need."""
     if jobs is None:
-        facts = gather_facts(document, project_root, sealed)
-        plan = Compiler(document, facts).plan(selection)
+        found = gather_facts(document, project_root, sealed)
+        plan = Compiler(document, found).plan(selection)
     else:
         plan = Plan(jobs=tuple(jobs), fixed=document.study.fixed or frozen is not None)
     paths = dataset_paths(document, project_root)
@@ -112,6 +114,7 @@ def build_submission(
         actor=actor,
         frozen=frozen,
         purpose=purpose,
+        facts=None if facts is None else dict(facts),
         max_usd=max_usd,
     )
 

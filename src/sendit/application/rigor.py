@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from ..domain.access import Grant, Power
-from ..domain.jobs import BlobRef, JobKind, Plan, Software
+from ..domain.jobs import BlobRef, JobKind, Plan
 from ..domain.ledger import EntryType
 from ..domain.primitives import plain, tuples
 from ..domain.study import Mode, StudyDocument
@@ -16,13 +16,13 @@ from ..domain.target import Target
 from .audits import audit_jobs, audit_result
 from .checks import judge_checks, latest_check
 from .commits import CommitStore, read_tree
-from .compiler import DataPieces, Facts
+from .compiler import Facts
 from .coordinator import RefusedError, commit_space
 from .freezing import draft
 from .history import History, PlanState, outcomes
 from .labels import labels, openings
 from .operations import SUBMIT_CHECKS, Service, operation
-from .plans import FrozenPlan, compare
+from .plans import FrozenPlan, compare, read_facts
 from .report import build, make_case, verify
 from .state import JobStatus, blob
 from .submission import EnvironmentBuild, Submission
@@ -40,15 +40,15 @@ def _records(service: Service) -> Callable[[str], Mapping[str, Any]]:
 
 def _facts(raw: Mapping[str, Any], history: History, document: StudyDocument) -> Facts:
     """Read the client's file hashes, taking sealed data from the ledger and nowhere else."""
-    data = {name: DataPieces(**tuples(item)) for name, item in raw["data"].items()}
+    found = read_facts(raw)
+    data = dict(found.data)
     for dataset in document.datasets:
         if dataset.sealed:
             data.pop(dataset.name, None)
             item = history.sealed.get(dataset.name)
             if item is not None and item.unsealed_at is None:
                 data[dataset.name] = item.as_pieces()
-    software = {name: Software.model_validate(tuples(s)) for name, s in raw["software"].items()}
-    return Facts(software=software, data=data)
+    return Facts(software=found.software, data=data)
 
 
 # Sealed data

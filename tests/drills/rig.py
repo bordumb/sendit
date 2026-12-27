@@ -7,6 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
+from sendit.adapters import search
 from sendit.adapters.agent.link import CommandLinks, receive_bytes, send_bytes
 from sendit.adapters.ledger.sqlite import SqliteLedger
 from sendit.adapters.providers.local import LocalProvider
@@ -49,6 +50,7 @@ class Bench:
             provider=lambda target: self.provider,
             vault=self.vault,
             sealed=self.sealed,
+            find_search=search.find,
         )
 
     def start(self):

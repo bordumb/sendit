@@ -221,6 +221,52 @@ def run_command(
         return launch(client, report, detach=detach, max_usd=max_usd, yes=yes, json_=json_)
 
 
+@app.command()
+def search(
+    study: StudyFile = Path("study.toml"),
+    target: TargetName = None,
+    detach: Annotated[bool, typer.Option("--detach", "-d", help="Start it and leave")] = False,
+    max_usd: Annotated[float | None, typer.Option(help="Never spend more than this")] = None,
+    request_id: Annotated[
+        str | None, typer.Option(help="Repeating a request with the same ID starts nothing new")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before spending")] = False,
+    json_: Json = False,
+) -> int:
+    """Search for good settings, adding trials as results come in."""
+    with Client(study.parent) as client:
+        need_coordinator(client)
+        options = {"max_usd": max_usd, "request_id": request_id}
+        report = client.plan_search(Study.load(study), client.target(target), **options)
+        code = launch(
+            client, report, detach=detach, max_usd=max_usd, yes=yes, json_=json_, quiet=not detach
+        )
+        if not detach:
+            show_trials(client.call("trials", run=client.newest(report.submission.request_id)))
+    return code
+
+
+@app.command()
+def trials(run: RunName = "", json_: Json = False) -> None:
+    """Show a search's trials, best first."""
+    del json_
+    with Client() as client:
+        show_trials(client.call("trials", run=run))
+
+
+def show_trials(found: dict[str, Any]) -> None:
+    """Print trials as a table, or as JSON."""
+    if show.Mode.json:
+        show.data(found)
+        return
+    rows = []
+    for item in found["trials"]:
+        settings = " ".join(f"{name}={value}" for name, value in item["params"].items())
+        value = "" if item["value"] is None else f"{item['value']:.6g}"
+        rows.append((str(item["trial"]), item["arm"] or "", settings, value, item["status"]))
+    show.table(("Trial", "Arm", "Settings", "Value", "Status"), rows)
+
+
 def launch(
     client: Client,
     report: Report,

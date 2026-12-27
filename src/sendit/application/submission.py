@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Self
+from typing import Any, Self
 
 from pydantic import Field, model_validator
 
@@ -36,6 +36,7 @@ class Submission(DomainModel):
     actor: Actor
     frozen: str | None = None
     purpose: str = "run"
+    facts: dict[str, Any] | None = None
     max_usd: float | None = None
 
     @model_validator(mode="after")

@@ -10,9 +10,9 @@ from pydantic import Field
 
 from ..domain.jobs import BlobRef, Job, JobKind, Software
 from ..domain.ledger import Actor
-from ..domain.primitives import DomainModel, Sha256, canonical_digest, plain
+from ..domain.primitives import DomainModel, Sha256, canonical_digest, plain, tuples
 from ..domain.study import StudyDocument
-from .compiler import AUDIT_STAGE, Facts, repeat_job
+from .compiler import AUDIT_STAGE, DataPieces, Facts, repeat_job
 from .submission import EnvironmentBuild
 
 ID_LENGTH = 12
@@ -88,6 +88,13 @@ def facts_view(facts: Facts) -> dict[str, Any]:
         "software": {name: item.model_dump(mode="json") for name, item in facts.software.items()},
         "data": {name: pieces_view(pieces) for name, pieces in facts.data.items()},
     }
+
+
+def read_facts(raw: Mapping[str, Any]) -> Facts:
+    """Read what `facts_view` wrote."""
+    data = {name: DataPieces(**tuples(item)) for name, item in raw["data"].items()}
+    software = {name: Software.model_validate(tuples(s)) for name, s in raw["software"].items()}
+    return Facts(software=software, data=data)
 
 
 def pieces_view(pieces: Any) -> dict[str, tuple[str, int]]:

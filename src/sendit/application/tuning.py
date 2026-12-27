@@ -179,12 +179,12 @@ def tuning_jobs(
             selection = Selection(
                 mode=Mode.EXPLORE, seeds=tuning.seeds, arms=(arm,), arm_params={arm: config}
             )
-            for job in _numbered(compiler.jobs(selection), number):
+            for job in numbered(compiler.jobs(selection), number):
                 found[job.id] = job
     return list(Plan(jobs=tuple(found.values())).jobs)
 
 
-def _numbered(jobs: Sequence[Job], number: int) -> list[Job]:
+def numbered(jobs: Sequence[Job], number: int) -> list[Job]:
     """Put the trial number in each key. Keys are for people and not part of an ID."""
     names = {job.id: f"t{number}-{job.key}" for job in jobs}
     return [

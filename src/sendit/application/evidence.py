@@ -71,7 +71,7 @@ def readings(document: StudyDocument, states: Mapping[str, JobState], metric: st
                 seed=job.seed,
                 part=_part(job),
                 job=job,
-                config=_config(job, states),
+                config=config_of(job, states),
                 status=status,
                 value=value if status == "ok" else None,
                 state=state,
@@ -110,11 +110,12 @@ def _part(job: Job) -> str:
     return " ".join([job.task, *axes])
 
 
-def _config(job: Job, states: Mapping[str, JobState]) -> Mapping[str, Any]:
+def config_of(job: Job, states: Mapping[str, JobState]) -> Mapping[str, Any]:
+    """Return the settings behind a job. A scoring job has those of the job it scores."""
     if job.params or not job.parents:
         return job.params
     first = states.get(job.parents[0].job_id)
-    return _config(first.job, states) if first else job.params
+    return config_of(first.job, states) if first else job.params
 
 
 def config_key(config: Mapping[str, Any]) -> str:

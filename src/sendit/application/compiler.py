@@ -60,6 +60,7 @@ class Selection:
     arms: tuple[str, ...] | None = None
     arm_params: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     stages: tuple[str, ...] | None = None
+    params: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -221,7 +222,7 @@ class Compiler:
         if seeds is None:
             practice = selection.mode is Mode.PRACTICE
             seeds = (doc.practice.seeds or doc.matrix.seeds[:1]) if practice else doc.matrix.seeds
-        base = self._base_params(selection.mode)
+        base = {**self._base_params(selection.mode), **selection.params}
         arms: list[tuple[str | None, Mapping[str, Any]]] = [(None, {})]
         if doc.arms:
             arms = [

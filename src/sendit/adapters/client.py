@@ -20,7 +20,8 @@ from ..application.checks import check_jobs
 from ..application.compiler import DataPieces, Selection, dataset_paths, gather_facts
 from ..application.forecast import Forecast, forecast
 from ..application.planning import build_submission, environment_build, lock_build, upload_code
-from ..application.plans import FrozenPlan, facts_view
+from ..application.plans import FrozenPlan, facts_view, read_facts
+from ..application.searching import SearchDriver
 from ..application.submission import Submission
 from ..domain.jobs import Job
 from ..domain.ledger import Actor
@@ -28,6 +29,7 @@ from ..domain.placement import NodeShape
 from ..domain.primitives import format_duration, tuples
 from ..domain.study import Mode, StudyDocument
 from ..domain.target import Target
+from . import search
 from .anchors import open_anchor
 from .config import ConfigError, Settings, load_settings, load_study, load_target
 from .connect import Connection, connect
@@ -115,6 +117,10 @@ class Report:
             stages[job.stage] = stages.get(job.stage, 0) + 1
         parts = ", ".join(f"{count} {name}" for name, count in stages.items())
         found.append(("Jobs", f"{len(plan.jobs)} total: {parts}"))
+        search = self.submission.document.search
+        if self.submission.purpose == "search" and search is not None:
+            text = f"up to {search.trials} trials, {search.at_once} at once, by {search.method}"
+            found.append(("Search", f"{text}. Jobs and time below cover the first round"))
         left = len(plan.jobs) - len(self.done)
         found.append(("Reuse", f"{len(self.done)} already done, {left} to run"))
         if left and not cast.impossible:
@@ -409,6 +415,16 @@ class Client:
             raise ConfigError("there is nothing left to tune")
         jobs = [Job.model_validate(tuples(raw)) for raw in found]
         return self.plan(study, target, Selection(), jobs=jobs, purpose="tune", **options)
+
+    def plan_search(self, study: Study, target: Target, **options: Any) -> Report:
+        """Plan a search. The coordinator adds the later trials as results come in."""
+        spec, facts = study.document.search, self.facts(study.document, study.root)
+        if spec is None:
+            raise ConfigError(f"{study.path.name} has no [search] table")
+        driver = SearchDriver(study.document, read_facts(facts), search.find(spec.method))
+        jobs = driver.next({}).jobs
+        options = {"purpose": "search", "facts": facts, **options}
+        return self.plan(study, target, Selection(), jobs=jobs, **options)
 
     def plan_checks(self, study: Study, target: Target, **options: Any) -> Report:
         """Plan the code checks."""

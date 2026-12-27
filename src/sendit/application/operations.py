@@ -25,6 +25,7 @@ from ..ports.statistics import StatisticsPort
 from .commits import CommitStore
 from .coordinator import Coordinator, RefusedError, commit_space
 from .reaper import Reaper, provider_key
+from .searching import trial_table
 from .state import RunState
 from .submission import Submission
 from .views import run_detail, run_summary, visible_text
@@ -333,6 +334,15 @@ _TELLING = (
 def run_hides(run: RunState) -> bool:
     """Whether a run's scores must not be shown yet."""
     return run.mode is Mode.CONFIRM and run.active and not run.peeked
+
+
+@operation("trials", Power.READ)
+def _trials(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """List a search's trials, best first."""
+    del who
+    with service.coordinator.lock:
+        run = service.run(args.get("run", ""))
+        return {"run": run.id, "active": run.active, "trials": trial_table(run)}
 
 
 # Files

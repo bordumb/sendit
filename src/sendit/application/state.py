@@ -107,6 +107,7 @@ class RunState:
     outcome: str = ""
     peeked: bool = False
     metric_marks: dict[str, int] = field(default_factory=dict)
+    curves: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
 
     @property
     def document(self) -> StudyDocument:
@@ -288,6 +289,13 @@ def _finished(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
 
 def _metrics(run: RunState, _: Entry, data: dict[str, Any]) -> None:
     run.metric_marks[data["node"]] = data["event"]
+    search = run.document.search
+    if search is None or search.watch is None or run.submission.purpose != "search":
+        return
+    for point in data["points"]:
+        if point.get("step") is not None and search.watch in point["values"]:
+            line = run.curves.setdefault(data["job_id"], [])
+            line.append((point["step"], point["values"][search.watch]))
 
 
 def _peeked(run: RunState, _entry: Entry, _data: dict[str, Any]) -> None:

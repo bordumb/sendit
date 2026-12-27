@@ -30,11 +30,14 @@ from ..ports.nodes import (
     NodeState,
     NotCreatedError,
 )
+from ..ports.search import SearchPort
 from ..ports.secrets import SealedDataPort, SecretVault
 from ..ports.storage import BlobStorePort
 from .commits import CommitOutcome, CommitStore
 from .compiled import CompiledPrograms
 from .orders import OrderBuilder
+from .plans import read_facts
+from .searching import SearchDriver
 from .session import NodeSession
 from .state import (
     JobState,
@@ -85,6 +88,10 @@ class Tools:
     vault: SecretVault
     sealed: SealedDataPort
     clock: Callable[[], float] = time.time
+    find_search: Callable[[str], SearchPort] | None = None
+
+
+_SEARCH = Actor(name="search", kind="system")
 
 
 def commit_space(mode: Mode) -> str:
@@ -150,10 +157,13 @@ class RunKeeper:
         self._last_refusal = ""
         # Machines that arrived after a restart, before anyone sent the secrets again.
         self._lacking: set[str] = set()
+        self._stopped: set[str] = set()
         self._no_more_coming = False
         self._order = {job_id: index for index, job_id in enumerate(run.jobs)}
         self._deadline_cost = self._chain_lengths()
         self._note = ""
+        self._search_problem = ""
+        self._driver = self._find_driver()
         # Requests whose fate is unknown after a restart are repeated under the same names.
         again: dict[int, list[str]] = {}
         for node in run.nodes.values():
@@ -161,6 +171,20 @@ class RunKeeper:
                 again.setdefault(node.gpus, []).append(node.name)
         for gpus, names in again.items():
             self._ask(tuple(names), gpus)
+
+    def _find_driver(self) -> SearchDriver | None:
+        sent = self.run.submission
+        if sent.purpose != "search" or self._tools.find_search is None:
+            return None
+        spec = sent.document.search
+        if spec is None or sent.facts is None:
+            return None
+        try:
+            method = self._tools.find_search(spec.method)
+            return SearchDriver(sent.document, read_facts(sent.facts), method)
+        except Exception as exc:  # The method can be anybody's code.
+            self._search_problem = f"the search cannot run: {exc}"
+            return None
 
     # Recording
 
@@ -203,6 +227,7 @@ class RunKeeper:
         for key, name in self._programs.due(self._sessions):
             self._sessions[name].do("save_compiled", {"key": key})
         self._cancel_blocked()
+        self._look_further()
         if not (self.run.draining or self.run.cancelled or self.run.settled):
             self._grow(now)
             self._schedule()
@@ -1035,6 +1060,11 @@ class RunKeeper:
         before = Plan(
             jobs=tuple(s.job for s in self.run.jobs.values()), fixed=self.run.submission.plan.fixed
         )
+        return self._extend(before, jobs, because, actor)
+
+    def _extend(
+        self, before: Plan, jobs: Iterable[Job], because: Iterable[str], actor: Actor
+    ) -> list[str]:
         after = before.extend(jobs)
         fresh = after.jobs[len(before.jobs) :]
         if fresh:
@@ -1047,6 +1077,27 @@ class RunKeeper:
             self._deadline_cost = self._chain_lengths()
             self.reuse()
         return [job.id for job in fresh]
+
+    def _look_further(self) -> None:
+        """Let a search add trials and stop poor ones."""
+        if self.run.draining or self.run.cancelled:
+            return
+        if self._driver is None:
+            if self._search_problem and not self.run.settled:
+                self._give_up(self._search_problem)
+            return
+        try:
+            wish, actor = self._driver.next(self.run.jobs, self.run.curves), _SEARCH
+        except Exception as exc:  # The method can be anybody's code.
+            self._give_up(f"the search failed: {exc}")
+            return
+        asked = [job_id for job_id in wish.stop if job_id not in self._stopped]
+        if asked:
+            self._stopped.update(asked)
+            self.cancel(asked, "worse than most other trials at the same step", actor)
+        if wish.jobs:
+            before = Plan(jobs=tuple(state.job for state in self.run.jobs.values()))
+            self._extend(before, wish.jobs, wish.because, actor)
 
     def reuse(self) -> None:
         """Skip jobs whose result is already saved, and find checkpoints to resume from."""
@@ -1100,7 +1151,10 @@ class RunKeeper:
         counts = {status: 0 for status in JobStatus}
         for state in run.jobs.values():
             counts[state.status] += 1
-        if counts[JobStatus.DONE] == len(run.jobs):
+        # In a search a failed or stopped trial is an answer, not a problem.
+        searched = self._driver is not None and counts[JobStatus.DONE] > 0
+        whole = not (run.cancelled or run.draining)
+        if counts[JobStatus.DONE] == len(run.jobs) or (searched and whole):
             outcome = "done"
         elif run.cancelled:
             outcome = "cancelled" if not run.preflight_failed else "failed"

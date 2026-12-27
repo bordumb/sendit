@@ -281,6 +281,48 @@ class Tuning(DomainModel):
     seeds: tuple[int, ...] = (0,)
 
 
+class Range(DomainModel):
+    """Every number between two ends."""
+
+    low: FiniteFloat
+    high: FiniteFloat
+    log: bool = False
+    whole: bool = False
+
+    @model_validator(mode="after")
+    def _in_order(self) -> Self:
+        if self.low >= self.high:
+            raise ValueError("a range needs low < high")
+        if self.log and self.low <= 0:
+            raise ValueError("a log range needs low > 0")
+        return self
+
+
+class Search(DomainModel):
+    """A run that adds trials as it learns. For equal effort across arms, use [tuning]."""
+
+    space: dict[ParamName, tuple[Scalar, ...] | Range] = Field(min_length=1)
+    method: str = "random"
+    trials: int = Field(ge=1, le=10_000)
+    at_once: int = Field(default=8, ge=1, le=1000)
+    metric: str | None = None
+    better: Literal["higher", "lower"] | None = None
+    seeds: tuple[int, ...] = Field(default=(0,), min_length=1)
+    seed: int = 0
+    patience: int | None = Field(default=None, ge=1)
+    stop_early: bool = False
+    watch: str | None = None
+    watch_better: Literal["higher", "lower"] | None = None
+
+    @model_validator(mode="after")
+    def _watchable(self) -> Self:
+        if self.stop_early and self.watch is None:
+            raise ValueError(
+                "stop_early needs watch, the name of a metric that jobs log while they run"
+            )
+        return self
+
+
 class Confirm(DomainModel):
     """Size and failure rule of the confirm run."""
 
@@ -360,6 +402,7 @@ class StudyDocument(DomainModel):
     arms: tuple[Arm, ...] = ()
     claims: tuple[Claim, ...] = ()
     tuning: Tuning | None = None
+    search: Search | None = None
     confirm: Confirm | None = None
     fairness: Fairness = Fairness()
     evaluator: Evaluator | None = None

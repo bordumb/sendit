@@ -29,7 +29,7 @@ from ..domain.target import Target
 from ..ports.hosts import HostSetup
 from ..ports.nodes import AllocationPort
 from ..ports.storage import BlobStorePort
-from . import statistics
+from . import search, statistics
 from .agent.link import CommandLinks, receive_bytes, send_bytes
 from .api.server import serve
 from .aws.keys import key_source
@@ -138,6 +138,7 @@ class Daemon:
             provider=self.provider,
             vault=MemoryVault(),
             sealed=sealed,
+            find_search=search.find,
         )
         owner = f"{self.owner}-{self.home.id[:6]}"
         self.coordinator = Coordinator(tools, Settings(owner=owner, **self.tuning), epoch=epoch)
