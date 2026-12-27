@@ -1,0 +1,83 @@
+[project]
+name = "sendit"
+version = "0.1.0"
+description = "Type-driven hexagonal toolkit for local and ephemeral cloud research experiments"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "pydantic>=2.10,<3",
+]
+
+[project.scripts]
+sendit = "sendit.adapters.cli.app:main"
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.13"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "deeplint>=0.1,<0.2",
+    "pytest>=8.3,<10",
+    "ruff>=0.14,<1",
+    "ty>=0.0.76,<1",
+]
+
+[tool.uv.sources]
+deeplint = { path = "../deeplint-base/deeplint-py", editable = true }
+
+[tool.deeplint]
+source_roots = ["src"]
+internal_packages = ["sendit"]
+
+[[tool.deeplint.import_policies]]
+name = "Domain is pure and independent of ports, application services, adapters, and numerical frameworks"
+importers = ["sendit.domain"]
+forbidden = [
+    "sendit.ports",
+    "sendit.application",
+    "sendit.adapters",
+    "subprocess",
+    "asyncio",
+    "numpy",
+    "jax",
+    "torch",
+]
+
+[[tool.deeplint.import_policies]]
+name = "Ports depend only on the pure domain and never on concrete adapters or application wiring"
+importers = ["sendit.ports"]
+forbidden = [
+    "sendit.application",
+    "sendit.adapters",
+    "subprocess",
+    "numpy",
+    "jax",
+    "torch",
+]
+
+[[tool.deeplint.import_policies]]
+name = "Application core orchestrates strictly through ports without importing concrete adapters"
+importers = ["sendit.application"]
+forbidden = [
+    "sendit.adapters",
+    "numpy",
+    "jax",
+    "torch",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["B", "D", "E4", "E7", "E9", "F", "I", "RET", "SIM", "SLF", "UP"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D", "SLF001"]
