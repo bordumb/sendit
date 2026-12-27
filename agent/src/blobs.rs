@@ -333,9 +333,7 @@ impl Blobs {
                 if link.contains("x-amz-checksum-sha256") {
                     request = request.set("x-amz-checksum-sha256", &checksum(sha));
                 }
-                let sent = request
-                    .timeout(Duration::from_secs(3600))
-                    .send(self.open(sha)?);
+                let sent = request.timeout(Duration::from_secs(3600)).send(self.open(sha)?);
                 if sent.is_ok() {
                     self.events.emit(
                         "blob_sent",
@@ -355,8 +353,9 @@ impl Blobs {
 
 /// The hash as S3 writes it.
 fn checksum(sha: &str) -> String {
-    let bytes: Vec<u8> =
-        (0..sha.len() / 2).filter_map(|n| u8::from_str_radix(&sha[2 * n..2 * n + 2], 16).ok()).collect();
+    let bytes: Vec<u8> = (0..sha.len() / 2)
+        .filter_map(|n| u8::from_str_radix(&sha[2 * n..2 * n + 2], 16).ok())
+        .collect();
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 

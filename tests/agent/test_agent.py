@@ -121,7 +121,7 @@ class Rig:
             "python": (sys.executable,),
             "timeout": 30,
         }
-        return JobOrder(**{**base, **fields})
+        return JobOrder.model_validate({**base, **fields})
 
     def run(self, mode, attempt=1, **fields):
         self.link.call("run", self.order(mode, attempt, **fields).model_dump(mode="json"))

@@ -235,10 +235,8 @@ impl Agent {
         if self.lease.lock().unwrap().draining {
             return Err("this machine is stopping".into());
         }
-        let handle = Arc::new(Handle::new(
-            order.vram_limit_gb.map(|gb| gb * 1024.0),
-            order.gpus.clone(),
-        ));
+        let handle =
+            Arc::new(Handle::new(order.vram_limit_gb.map(|gb| gb * 1024.0), order.gpus.clone()));
         {
             let mut running = self.running.lock().unwrap();
             if running.contains_key(&name) {

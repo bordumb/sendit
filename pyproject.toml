@@ -92,3 +92,5 @@ convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D", "SLF001"]
+# The shim runs on Python 3.9 and later, inside other people's environments.
+"agent/shim/**" = ["D", "UP031"]
