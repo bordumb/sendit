@@ -1,128 +1,280 @@
-# 0001 · `sendit`: Type-Driven Hexagonal Experiment & Cloud Fleet Toolkit
+# 0001 · `sendit`: launching AI experiments from one laptop to a GPU cluster
 
-- **Status:** Accepted · Initial Architecture & Product Specification
-- **Build & Tooling:** `uv` (`uv_build`), `ruff` (Google docstrings + strict lint), `ty` (static type checker), `deeplint` (architectural import boundaries), `typer` + `rich` (CLI)
-- **Target Workloads:** Local CPU/GPU prototyping, massive air-gapped CPU discovery fleets (Fly.io), and multi-node / multi-GPU / shared-GPU cloud training & evaluation campaigns (Runpod, AWS EC2) with zero-framework multi-core independent auditing.
-
----
-
-## 1. Motivation & Design Philosophy
-
-Across hundreds of continual-learning and memory-discovery experiments, research code naturally scales along a steep operational curve:
-
-1. **Fast local CPU sweeps** over seeds and synthetic streams.
-2. **High-concurrency air-gapped CPU fleets** (e.g., 4 × 16-vCPU ephemeral Fly.io machines running 24–32 single-threaded evolutionary search slots) where zero evaluation data may touch remote hosts.
-3. **Hierarchical multi-GPU cloud campaigns** (e.g., 6 × RTX 5090/4090 pods on Runpod or AWS EC2) where even a *single GPU* executes multiple independent jobs concurrently (such as 5 parallel Phase-1 discovery/tuning stages followed by 3 parallel Phase-2 Transformer evaluation tracks), sharing an on-host persistent compiler cache (`JAX` / `Triton` / `TorchInductor`), streaming live progress, pulling back multi-megabyte float32/float64 checkpoint bundles atomically as each seed finishes, and guaranteeing verified-empty cloud teardown under hard time and dollar lease caps.
-4. **Zero-framework local multi-core audits** verifying saved checkpoints in pure float64 math across spawned CPU processes that enforce zero `jax` or `torch` imports.
-
-Historically, scaling along this curve required writing a bespoke ~350-line orchestration script per study. `sendit` eliminates all per-study infrastructure code by separating **what an experiment computes** from **where and how it executes**.
-
-### Core Engineering Rules
-
-1. **Hexagonal Architecture (Ports & Adapters):**
-   - The **Domain** ring contains pure immutable value types, cycle-checked job DAGs, device topologies, and wire protocol frames—zero I/O, zero subprocesses, zero cloud SDKs, zero CLI frameworks, and zero ML libraries.
-   - The **Ports** ring defines structural `Protocol` contracts for fleet provisioning, execution slots, write-once artifact storage, audit journals, and studies.
-   - The **Application** ring implements dependency-driven async DAG scheduling, deterministic source tarballing, SHA-256 dataset verification, declarative TOML DAG compilation, universal worker framing, and spawned multi-core isolated auditing strictly over ports.
-   - The **Adapters** ring provides concrete driving adapters (`typer` CLI and Python SDK) and driven adapters (`local` CPU/GPU, `fly` CPU, `runpod` GPU, `aws` EC2 GPU/CPU, filesystem write-once store, and JSON fleet journal).
-   - Import boundaries are enforced mechanically on every check via `deeplint` policies and architectural import tests.
-
-2. **Type-Driven Development ("Parse, Don't Validate"):**
-   - All boundaries parse raw TOML/JSON once into `frozen=True, extra="forbid", strict=True` immutable models.
-   - Illegal operational states are **unconstructable**:
-     - `slots_per_gpu > 1` combined with `preallocate_vram = true` is rejected at parse time, preventing deterministic multi-process VRAM OOMs.
-     - `job_timeout_seconds > lease_seconds` or `max_compute_usd > max_budget_usd` is rejected before any cloud API call can be made.
-     - Cyclic, duplicate, missing, self-referential, or format-mismatched DAG edges cannot form an `ExecutionPlan`.
-     - Staged datasets require a validated 64-character lowercase `Sha256` digest and traversal-free `RemotePosixPath`; omitting datasets makes `manifest.is_air_gapped == True` hold by construction.
-
-3. **Dual Authoring Ergonomics (100% Declarative TOML + Typed Python SDK):**
-   - **Config-Driven Mode (default):** Researchers write plain Python science functions with zero `sendit` imports and declare sweeps or multi-wave pipelines (`Phase 1 -> Phase 2 -> Merge`) in `study.toml`.
-   - **Typed Python SDK Mode:** Advanced dynamic graphs construct `ExecutionPlan` or implement `StudyPort` directly in Python and run on the exact same engine and target presets.
-
-4. **Financial & Scientific Safety Invariants:**
-   - Pre-flight clean-fleet guard (`allow_unrelated_instances = false` by default).
-   - Dual-layer lease enforcement: coordinator timeouts + detached in-guest self-termination watchdogs (`sleep <lease> && self-terminate`) that fire even if the laptop loses Wi-Fi or crashes.
-   - Forced teardown in `finally:` with active polling confirming `verified_empty = true`, recorded in immutable `lease.json`, `hosts.json`, and `closed.json` receipts.
-   - Write-once atomic commits (`os.link` / atomic rename) storing plan digests, parent provenance digests, and sidecar SHA-256 receipts so interrupted runs resume cleanly even across different providers.
+- **Status:** Draft · Revision 2 (2026-12-27). Replaces the "Accepted" first revision
+- **Scope:** Launching, running, resuming, recording and tearing down experiments
+- **Next spec:** [0002](0002_scientific_rigor.md) covers scientific rigor: frozen plans, sealed data, tuning budgets, statistics and audits. This spec records the facts 0002 needs (§12)
+- **Languages:** Python for the SDK, CLI and coordinator. Rust for the small program that runs on each machine
+- **Tooling:** `uv`, `ruff`, `ty`, `deeplint`, `pytest`, `typer` + `rich`, `cargo`
 
 ---
 
-## 2. Hexagonal System Architecture
+## 1. What we are building
+
+`sendit` takes an experiment written as plain Python and runs it anywhere, from one laptop core to many multi-GPU machines, without changing the experiment. It should be the best tool for launching AI experiments at small and large scale.
+
+A researcher should never have to think about these four things:
+
+1. **Where it runs.** Changing the target file moves the experiment
+2. **Whether it survives.** Closing the laptop, losing a machine or a crash costs minutes of work, not the run
+3. **What it costs.** No run can spend past its budget, and no machine is left billing
+4. **What produced a result.** Every result names the exact code, data, environment and settings behind it
+
+### 1.1 Scale targets
+
+These are design targets. Each one needs a passing test before we claim it.
+
+| Tier | Shape | First supported by |
+|---|---|---|
+| Small | One machine, CPU or 1 GPU, up to 100 jobs | Local |
+| Medium | Up to 50 machines, several jobs per GPU, up to 2,000 jobs | SkyPilot, then native |
+| Large | One job across 8 machines × 8 GPUs, running for days | SkyPilot, then native |
+
+### 1.2 Decision: SkyPilot now, our own stack after
+
+We want full control of the launch stack. Building every provider first would delay everything else, so:
+
+- We ship a **SkyPilot adapter** now, to reach AWS, Runpod, Slurm and Kubernetes quickly
+- SkyPilot is used **only to obtain and release machines**. Scheduling, retries, checkpoints, logs, budgets and records belong to `sendit` from day one
+- We replace it one provider at a time, using the measurable tests in §9
+- **Local and Fly.io are native from the start.** SkyPilot's documentation does not list Fly.io
+
+**What this costs us:** a large dependency for a while, plus discipline. Each SkyPilot feature we lean on is one more thing to rebuild, so §9.2 lists the features we refuse to use.
+
+### 1.3 Not goals
+
+- Serving models in production
+- A hosted, multi-tenant service. One coordinator serves one person or one trusted team
+- Replacing PyTorch, JAX or `torchrun`. We start them and do not wrap them
+- A general data pipeline tool
+
+---
+
+## 2. Core rules
+
+1. **The laptop is only a client.** For cloud runs, no job, record or teardown depends on it staying awake
+2. **Identity belongs to the job, not the plan.** Adding a seed runs only that seed. Changing a dataset reruns every job that reads it
+3. **A result is reused only when everything behind it matches.** When unsure, rerun
+4. **Nothing is deleted until its copy is verified.** This covers checkpoints, scratch folders and machines
+5. **Every spend has a ceiling set before launch,** and more than one mechanism enforces it
+6. **Say only what is checked.** If a protection is not enforced on a target, `plan` says so
+7. **No SkyPilot-only features.** Everything must also work on the native local provider
+
+### 2.1 Engineering rules
+
+- **Ports and adapters.** `domain` is pure. `ports` holds contracts. `application` uses only ports. `adapters` touch the outside world. `deeplint` enforces this in CI
+- **Parse once at the edge** into frozen, strict models. Invalid states should fail at parse time
+- **Providers are plugins.** Compute providers register through the `sendit.providers` entry point, and coordinator hosts through `sendit.coordinator_hosts`. No provider or host name appears in `domain`, `ports` or `application`
+- **One shared test suite per port.** Every provider passes the same tests, including the failure tests
+
+---
+
+## 3. Architecture
 
 ```mermaid
 flowchart TB
-    subgraph Driving["Driving Adapters (Inbound)"]
-        CLI["Typer + Rich CLI (sendit)"]
-        TOML["Declarative TOML Loader"]
-        SDK["Typed Python SDK"]
+    subgraph Client["Client (laptop, CI or an AI agent)"]
+        CLI["sendit CLI / Python SDK"]
     end
 
-    subgraph Hexagon["Pure Core (Enforced by DeepLint + ty)"]
-        subgraph App["Application Services"]
-            Compiler["Declarative Matrix & Wave DAG Compiler"]
-            Campaign["Campaign & Preflight Orchestrator"]
-            Scheduler["Async Topological DAG Scheduler"]
-            Bundler["Deterministic Code & SHA-256 Asset Bundler"]
-            Auditor["Spawned Zero-Framework Multi-Core Auditor"]
-            WorkerLoop["Request-Pinned NDJSON Worker Runtime"]
-        end
-
-        subgraph Ports["Hexagonal Ports (Protocols)"]
-            StudyP["StudyPort"]
-            FleetP["FleetProviderPort & ProvisionedClusterPort"]
-            SlotP["ExecutionSlotPort"]
-            StoreP["ArtifactStorePort"]
-            JournalP["FleetJournalPort"]
-        end
-
-        subgraph Domain["Pure Domain Value Objects"]
-            GraphD["ExecutionPlan, Job, Artifact, SidecarOutput"]
-            TopoD["CpuSlotTopology, GpuSlotTopology, SlotCoordinate"]
-            LeaseD["LeasePolicy, PinnedDataset, WorkspaceManifest"]
-            ProtoD["WireFrame, FailureKind, JobOutcome"]
-        end
+    subgraph Coord["Coordinator (always on for cloud runs)"]
+        Compiler["Plan compiler"]
+        Sched["Scheduler and retry policy"]
+        Budget["Budget and lease keeper"]
+        Reaper["Reaper"]
+        Ledger[("Ledger: SQLite, append-only")]
     end
 
-    subgraph Driven["Driven Adapters (Outbound Infrastructure)"]
-        LocalA["Local Adapter (In-Process, Multi-CPU, Multi/Shared-GPU)"]
-        FlyA["Fly.io Adapter (Ephemeral Multi-vCPU Machines)"]
-        RunpodA["Runpod Adapter (Multi-Pod x Multi-GPU x Shared-GPU Slots)"]
-        AwsA["AWS EC2 Adapter (Tagged GPU/CPU Fleet + UserData Lease)"]
-        FsStore["Write-Once Atomic Filesystem Store"]
-        FsJournal["JSON Fleet Audit Journal (lease / hosts / closed)"]
+    subgraph Alloc["AllocationPort"]
+        Local["Local (native)"]
+        Fly["Fly.io (native)"]
+        Sky["SkyPilot (temporary)"]
+        Native["Runpod, AWS, Slurm, Kubernetes (native, later)"]
     end
 
-    CLI --> TOML
-    CLI --> Campaign
-    CLI --> Auditor
-    SDK --> Campaign
-    TOML --> Compiler
-    Compiler --> StudyP
-    Campaign --> Scheduler
-    Campaign --> Bundler
-    Campaign --> FleetP
-    Scheduler --> SlotP
-    Scheduler --> StoreP
-    Campaign --> JournalP
-    Ports --> Domain
-    App --> Ports
+    subgraph Node["Each machine"]
+        Agent["sendit-agent (Rust)"]
+        Shim["Python shim (standard library only)"]
+        User["Your experiment"]
+        Agent --> Shim --> User
+    end
 
-    LocalA -.->|"implements"| FleetP
-    FlyA -.->|"implements"| FleetP
-    RunpodA -.->|"implements"| FleetP
-    AwsA -.->|"implements"| FleetP
-    LocalA -.->|"spawns"| SlotP
-    FlyA -.->|"spawns"| SlotP
-    RunpodA -.->|"spawns"| SlotP
-    AwsA -.->|"spawns"| SlotP
-    FsStore -.->|"implements"| StoreP
-    FsJournal -.->|"implements"| JournalP
+    Blobs[("Blob store: S3, R2 or local disk")]
+
+    CLI -->|"submit, attach, cancel"| Coord
+    Compiler --> Sched
+    Sched --> Budget
+    Sched --> Ledger
+    Sched --> Alloc
+    Reaper --> Alloc
+    Alloc -->|"start machine with agent"| Node
+    Sched <-->|"SSH, reconnects freely"| Agent
+    Agent <-->|"checkpoints, outputs, logs"| Blobs
 ```
+
+### 3.1 The parts
+
+| Part | Job | If it dies |
+|---|---|---|
+| Client | Submit, watch, cancel | Nothing happens to the run |
+| Coordinator | Decide what runs where, and keep the ledger | Agents finish their current job. A restarted coordinator reads the ledger and reconnects |
+| Agent | Run jobs, save checkpoints, stream logs, enforce the lease | The machine is treated as lost and its jobs move |
+| Blob store | Hold every large file, named by its hash | Jobs keep output locally and retry the upload until the lease ends |
+
+**Local runs** use the same code with the coordinator inside the CLI process. There is no server to set up for small work. `--detach` starts it as a background process.
+
+**Cloud runs** need a coordinator that stays on. You point at one that exists, or name a host and `sendit` sets one up (§3.4). Fly.io is the default host and can be swapped. Running the coordinator on the laptop is allowed, and `plan` then warns that scheduling pauses while the laptop sleeps.
+
+### 3.2 Why the coordinator connects to the agents
+
+The coordinator opens SSH connections to agents. This works behind home networks and needs no public endpoint. The agent keeps running when the connection drops and replays missed events after reconnecting. The limit is the number of open connections. We test at 50 machines and add an agent-connects-out option only if a real run needs more.
+
+### 3.3 Ports
+
+| Port | Contract |
+|---|---|
+| `AllocationPort` | `request`, `describe`, `release`, `list_owned`. Asynchronous, so it fits clouds and queues alike |
+| `CoordinatorHostPort` | `ensure`, `describe`, `destroy`. Puts a coordinator on some host and returns its endpoint |
+| `NodeLinkPort` | Send work to an agent, receive events, resume from the last event seen |
+| `BlobStorePort` | `put`, `get`, `stat` by SHA-256, plus short-lived upload links |
+| `LedgerPort` | Append events, read current state |
+| `StudyPort` | Build a plan, validate outputs, summarize |
+| `SearchPort` | Look at finished jobs and propose new ones |
+| `CredentialPort` | Turn a reference such as `env:NAME` into a credential at run time |
+| `MetricsExportPort` | Copy metrics to W&B, MLflow or files |
+
+**One allocation port covers clouds and queues.** A provider's only job is to get N machines with an agent running on them. On AWS that means creating instances. On Slurm it means submitting a job whose command is the agent. After that, everything is the same.
+
+### 3.4 Connecting to a coordinator
+
+Connections live in `sendit.toml`, in the project or in `~/.config/sendit/`. The project file wins. There are two ways to connect, and the rest of `sendit` cannot tell them apart.
+
+**Point at one that exists.** An address and a credential are all the client needs:
+
+```toml
+[coordinator]
+url = "https://sendit.example.com"
+credential = "env:SENDIT_TOKEN"
+```
+
+The client asks the coordinator for its API version, its targets and your permissions. The coordinator already holds the store and provider connections, so a new teammate, CI job or AI agent needs nothing else.
+
+**Name a host and let `sendit` create it:**
+
+```toml
+[coordinator]
+host = "fly"
+region = "iad"
+credential = "env:FLY_API_TOKEN"
+
+[store]
+url = "s3://my-experiments/sendit"
+endpoint = "https://storage.example.com"
+credential = "keychain:sendit-store"
+
+[providers.runpod]
+credential = "env:RUNPOD_API_KEY"
+```
+
+`sendit coordinator up` makes reality match this file. It is safe to run twice. It lists what it will create and which credentials it will copy, by name, and asks first. If no coordinator exists, `run` offers the same step. Without a terminal, `run` never creates one on its own.
+
+**Changing the host is one edit.** For a machine you already own:
+
+```toml
+[coordinator]
+host = "ssh"
+address = "me@lab-box"
+credential = "ssh-agent"
+```
+
+`sendit coordinator move` then takes a last ledger copy, starts the new host and retires the old one. Runs continue, because the agents keep working and accept the new coordinator.
+
+#### What a host must provide
+
+We publish the coordinator as one container image. Any host that offers these things can run it:
+
+1. One container that is never stopped for being idle
+2. A disk that survives restarts
+3. Outgoing HTTPS and SSH
+4. A way in: HTTPS, or an SSH tunnel with no public port
+
+A host adapter has three functions and no scheduling logic. We ship `fly`, `ssh` and `local`. Kubernetes, AWS and others can be added as plugins without changing `sendit`, and all of them run the same host test suite.
+
+#### The Fly.io host
+
+Fly.io can do all four, but some of its defaults work against us, so the adapter sets these itself:
+
+- **Never sleep.** `fly launch` writes [settings that stop idle machines](https://docs.fly.io/launch/autostop-autostart). The adapter turns off both automatic stop and automatic start, and `doctor` checks that they stay off
+- **The disk is not a backup.** A volume [lives on one physical server](https://docs.fly.io/volumes/overview), has no built-in replication and gets one snapshot a day. Fly.io advises at least two volumes per app. We run one coordinator with one volume and rely on the ledger copy in the store, so a lost server means a restart and not a lost run
+- **Short tokens.** Fly.io tokens [last 20 years by default](https://docs.fly.io/security/tokens). The token that creates the app stays with the client. The coordinator gets one only if it also runs jobs on Fly.io. That token is limited to a separate app for jobs and has an expiry date
+- **Secrets are environment variables inside the machine.** Fly.io does not show them again, but [anyone who can deploy to the app can read them](https://docs.fly.io/apps/secrets). The coordinator therefore gets its own app
+
+#### Credentials
+
+Files hold references, never values. The same references work for coordinators, stores and providers:
+
+| Reference | Reads from |
+|---|---|
+| `env:NAME` | An environment variable |
+| `keychain:NAME` | The system keychain |
+| `file:PATH` | A file only you can read |
+| `command:NAME` | A helper you configured, such as a password manager |
+| `ssh-agent` | Your SSH agent |
+| `ambient` | The cloud's own login chain, such as an AWS role |
+
+A value pasted directly into a file is rejected with a message showing how to fix it. `sendit doctor` tests every connection and names the one that failed.
+
+#### Staying safe when the coordinator moves or dies
+
+- **The ledger is copied to the store** after every job commit, and at least once a minute. Losing the host's disk does not lose the run. A cloud coordinator therefore requires a `[store]`
+- **Only one coordinator is in charge.** Each start raises a number stored with the ledger. Agents refuse orders from a lower number
+- **After a loss,** a new coordinator restores the ledger, lists the machines it owns and asks each agent what it is running
 
 ---
 
-## 3. Configuration Schemas (`study.toml` & `targets/*.toml`)
+## 4. Job identity and storage
 
-### 3.1 Declarative `study.toml` (Multi-Wave GPU Study Example)
+### 4.1 Job ID
+
+Each job has a readable **key** (`seed-2371101-track1_prose`) and an **ID**. The ID is a SHA-256 over:
+
+| Included | Recorded but not included |
+|---|---|
+| Entrypoint, stage and task name | Provider and region |
+| Params, axes and seed | GPU model and driver version |
+| Code files used by the stage | Price and timing |
+| Environment lock, Python version, image digest | Secret names |
+| Non-secret environment variables | Attempt number |
+| SHA-256 of every dataset the stage declares | Machine name |
+| IDs of parent jobs and which outputs are used | |
+| Output declarations and ID format version | |
+
+Rules:
+
+- Every field is length-prefixed before hashing, so two different file trees cannot produce the same bytes
+- Local paths never enter the ID. Two checkouts of the same commit give the same IDs
+- GPU model can change numbers, so `pin_hardware = true` adds it to the ID. Mixed hardware inside one study is always reported
+- The code bundler **stops with an error** on files it will not ship, such as compiled `.so` files. It never skips them silently. Executable bits are kept
+
+### 4.2 The store
+
+- Blobs are named by hash and written once
+- A job commit is one small record: job ID, output hashes, parent output hashes, attempt and provenance
+- **Order:** upload blobs, verify hashes, write the commit, then allow scratch cleanup. A crash at any point can be retried safely
+- If two attempts of a job both finish, the first valid commit wins. The second is recorded, and a different result is flagged as nondeterminism
+- One store serves many plans. It is not locked to a single plan
+- Stored files are plain formats, readable without `sendit` or SkyPilot installed
+
+### 4.3 Passing files between jobs
+
+Jobs return a small JSON record and may declare named file outputs such as checkpoints. A later stage lists the outputs it needs and receives local paths. The JSON channel is capped at 1 MiB. Everything larger is a blob.
+
+With an S3-compatible store, agents upload and download directly using short-lived links, so no storage password reaches a machine. Without one, the coordinator copies files over SSH, which suits small runs only.
+
+---
+
+## 5. Configuration
+
+### 5.1 `study.toml`
 
 ```toml
 [study]
@@ -131,6 +283,15 @@ description = "Frozen ES slot memory vs human LFU-overwrite across 3 evaluation 
 entrypoint = "my_study.runner:run_stage"
 summarizer = "my_study.measures:summarize_and_render"
 
+[environment]
+python = "3.12"
+lock = "uv.lock"
+image = "docker.io/runpod/pytorch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[code]
+root = "src"
+include = ["my_study"]
+
 [params]
 n_layers = 2
 d_model = 256
@@ -138,360 +299,458 @@ n_heads = 4
 es_gens = 2000
 prose_steps = 2000
 
-[practice_overrides]
-es_gens = 4
-prose_steps = 2
-
-[workspace]
-code_root = "src"
-include = ["my_study"]
-
-[[workspace.datasets]]
-name = "wikitext2_bpe4096"
-local_path = "runs/data/virgin_wikitext2_bpe4096.npz"
-remote_path = "/tmp/data/virgin_wikitext2_bpe4096.npz"
-sha256 = "8066733da5adf466b6456ee0207103f518128aa52b00ee2f910bcfcf71300927"
-
-[[workspace.datasets]]
-name = "babilong_qa1"
-local_path = "runs/data/babilong_qa1_official.json"
-remote_path = "/tmp/data/babilong_qa1_official.json"
-sha256 = "95b6ce0a623031ddc1c4fa102bfd8a9ddbe09d87ab61720141a3b977d8289b4a"
-
-[workspace.preflight]
-command = ["python3", "-m", "my_study.runner", "--fast-self-test"]
-timeout_seconds = 180
+[practice]
+seeds = [2371101]
+params = { es_gens = 4, prose_steps = 2 }
 
 [matrix]
 seeds = [2371101, 2371102, 2371103, 2371104, 2371105, 2371106]
-practice_seeds = [2371101]
 
-[[waves]]
+[[datasets]]
+name = "wikitext2_bpe4096"
+path = "runs/data/virgin_wikitext2_bpe4096.npz"
+sha256 = "8066733da5adf466b6456ee0207103f518128aa52b00ee2f910bcfcf71300927"
+
+[[datasets]]
+name = "babilong_qa1"
+path = "runs/data/babilong_qa1_official.json"
+sha256 = "95b6ce0a623031ddc1c4fa102bfd8a9ddbe09d87ab61720141a3b977d8289b4a"
+
+[[stages]]
 name = "phase1"
-stages = ["p1_lfu", "p1_panels", "p1_slot_write_attn", "p1_slot_no_vmag", "p1_slot_sealed_occ"]
-sidecars = [{ name = "phase1_weights", relative_path = "phase1" }]
+tasks = ["p1_lfu", "p1_panels", "p1_slot_write_attn", "p1_slot_no_vmag", "p1_slot_sealed_occ"]
+outputs = [{ name = "weights", path = "phase1" }]
+resources = { gpus = 1, vram_gb = 10, cpus = 1 }
+timeout = "40m"
 
-[[waves]]
+[[stages]]
 name = "phase2"
-stages = ["track1_prose", "track2_bpe", "track3_babilong"]
-sidecars = [{ name = "audit_bundle", relative_path = "audit" }]
+tasks = ["track1_prose", "track2_bpe", "track3_babilong"]
+inputs = ["phase1.weights"]
+datasets = ["wikitext2_bpe4096", "babilong_qa1"]
+outputs = [{ name = "audit_bundle", path = "audit" }]
+resources = { gpus = 1, vram_gb = 10, cpus = 1 }
+timeout = "75m"
+checkpoint_every = "10m"
 
-[[waves]]
+[[stages]]
 name = "merge"
-stages = ["merge_seed"]
+tasks = ["merge_seed"]
+needs = ["phase2"]
+resources = { gpus = 0, cpus = 1 }
+timeout = "5m"
 
-[audit]
-auditor_target = "my_study.audit:verify_seed_f64"
-workers = 6
-forbidden_modules = ["jax", "torch"]
-timeout_seconds = 1800
+[preflight]
+command = ["python", "-m", "my_study.runner", "--fast-self-test"]
+timeout = "3m"
+
+[secrets]
+names = ["HF_TOKEN"]
 ```
 
-> **Note:** For simpler studies without intra-seed waves, omit `[[waves]]`. Setting `seeds = [1, 2, 3, 4, 5, 6]` creates 6 independent jobs; adding `[matrix.axes] arm = ["vsml", "neuro", "assoc"]` expands the Cartesian grid (`6 × 3 = 18` independent root jobs). Omitting `[[workspace.datasets]]` marks the run provably `air_gapped = true`.
-
-### 3.2 Reusable Target Presets (`targets/*.toml`)
+- **Stages are a graph.** `needs` waits for a stage. `inputs` waits for it and also delivers its files. By default a stage runs once per seed and axis combination. `scope = "study"` runs it once over all of them
+- **Datasets are declared per stage.** A stage cannot see a dataset it did not list
+- **Axes accept real values:**
 
 ```toml
-# targets/local-cpu.toml
-provider = "local"
-retries = 0
-timeout_seconds = 7200
+[matrix]
+seeds = [1, 2, 3, 4, 5, 6]
 
-[topology]
-accelerator = "cpu"
-slots_per_node = 6
-threads_per_slot = 1
-pin_jax_cpu = true
+[matrix.axes]
+arm = ["slot", "lfu", "delta"]
+lr = [0.001, 0.0003]
+n_layers = [2, 4]
 ```
+
+An axis with the same name as a param overrides that param. Readable job keys are shortened when they get long. The job ID stays exact.
+
+### 5.2 One job across many GPUs
+
+```toml
+[[stages]]
+name = "pretrain"
+tasks = ["pretrain"]
+resources = { nodes = 4, gpus = 8, cpus = 64, memory_gb = 512 }
+launcher = "torchrun"
+timeout = "72h"
+checkpoint_every = "20m"
+```
+
+`gpus`, `cpus` and `memory_gb` are per machine. A multi-machine job starts only when every machine is ready. If one is lost, all ranks stop and the job resumes from the last checkpoint on a full set. Launchers are `none`, `torchrun` and `jax`.
+
+### 5.3 Target files
 
 ```toml
 # targets/runpod-5090.toml
-provider = "runpod"
-name_prefix = "btsp-0237"
-image = "runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404"
-gpu_id = "NVIDIA GeForce RTX 5090"
-min_cuda_version = "12.8"
-cloud_type = "SECURE"
-node_count = 6
+backend = "skypilot"
+infra = "runpod"
+nodes = 6
 retries = 1
-allow_unrelated_instances = false
 
-[topology]
-accelerator = "gpu"
-gpus_per_node = 1
-slots_per_gpu = 3
-host_threads_per_slot = 1
-compiler_cache_dir = "/tmp/sendit_compiler_cache"
-preallocate_vram = false
-pin_jax_cuda = true
+[node]
+gpu = "RTX5090"
+gpus = 1
 
 [lease]
-lease_seconds = 10800
-job_timeout_seconds = 7200
-hourly_rate_usd_per_node = 1.39
+length = "3h"
+renew = false
 max_budget_usd = 30.00
+max_hourly_usd_per_node = 1.39
 ```
 
 ```toml
 # targets/fly-cpu.toml
-provider = "fly"
-app = "btsp-workers"
+backend = "fly"
 region = "iad"
-vm_size = "performance-16x"
-image = "registry.fly.io/btsp-workers@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-node_count = 4
+nodes = 4
 retries = 1
 
-[topology]
-accelerator = "cpu"
-slots_per_node = 6
-threads_per_slot = 1
+[node]
+size = "performance-16x"
 
 [lease]
-lease_seconds = 10800
-job_timeout_seconds = 9000
-hourly_rate_usd_per_node = 0.7334
+length = "3h"
+renew = false
 max_budget_usd = 15.00
+max_hourly_usd_per_node = 0.7334
 ```
 
 ```toml
-# targets/aws-g6e.toml
-provider = "aws"
-name_prefix = "sendit-gpu"
-region = "us-east-1"
-instance_type = "g6e.2xlarge"
-ami_id = "ami-0abcdef1234567890"
-key_name = "research-ephemeral"
-security_group_id = "sg-0123456789abcdef0"
-subnet_id = "subnet-0123456789abcdef0"
-node_count = 6
+# targets/aws-train.toml
+backend = "skypilot"
+infra = "aws/us-east-1"
+nodes = 4
 spot = true
-retries = 1
+retries = 5
 
-[topology]
-accelerator = "gpu"
-gpus_per_node = 1
-slots_per_gpu = 3
-compiler_cache_dir = "/tmp/sendit_compiler_cache"
-preallocate_vram = false
+[node]
+gpu = "H100"
+gpus = 8
 
 [lease]
-lease_seconds = 10800
-job_timeout_seconds = 7200
-hourly_rate_usd_per_node = 0.98
-max_budget_usd = 25.00
+length = "6h"
+renew = true
+max_budget_usd = 18000.00
+max_hourly_usd_per_node = 60.00
 ```
+
+**Replacing SkyPilot for a provider means changing `backend`.** `backend = "skypilot"`, `infra = "runpod"` becomes `backend = "runpod"`. Study files and stored results do not change. GPU names are ours, and each adapter translates them.
 
 ---
 
-## 4. The Six Core CLI Workflows & System/DAG Diagrams
+## 6. Running jobs
 
-In addition to `sendit init <dir>` (scaffolding a new study + target presets) and `sendit doctor` (probing local tools, GPUs, and cloud credentials without leaking secrets), day-to-day research revolves around **six core execution workflows**.
+### 6.1 What an experiment looks like
+
+Experiments stay plain Python with no `sendit` import:
+
+```python
+def run_stage(ctx: dict) -> dict:
+    state = load(ctx["resume_from"]) if ctx["resume_from"] else fresh(ctx["params"], ctx["seed"])
+    for step in range(state.step, ctx["params"]["prose_steps"]):
+        loss = train_step(state)
+        ctx["log"]({"loss": loss}, step=step)
+        if ctx["checkpoint_due"]():
+            ctx["save_checkpoint"](state.save(ctx["scratch_dir"]), step=step + 1)
+    return {"final_loss": evaluate(state)}
+```
+
+`ctx` also carries `axes`, `stage`, `task`, `datasets`, `inputs`, and the rank details for multi-GPU jobs. `ctx["seeds"]` splits the seed into separate ones for initialization, data order and data split.
+
+### 6.2 The agent and the shim
+
+The first revision ran `python -m sendit.worker` inside the research environment. That forced Python 3.12 and `pydantic` into every project. We split it:
+
+- **`sendit-agent`** is one static Rust binary. It owns processes, the lease clock, heartbeats, logs, uploads and GPU readings. It needs nothing from the image
+- **The shim** is one Python file using only the standard library, for Python 3.9 and later. It builds `ctx` and calls your function
+
+They talk over a local socket, so stray prints cannot corrupt the protocol. The message format is versioned and described in language-neutral schemas.
+
+**What this costs us:** a second toolchain, and Linux builds for x86-64 and ARM. In return the agent keeps working when the Python environment is broken, which is when we need it most.
+
+### 6.3 Packing several jobs on one GPU
+
+Jobs declare `vram_gb`, and the scheduler packs until the GPU is full. With 32 GB and 10 GB jobs that is three per GPU.
+
+Turning off JAX preallocation does not cap memory, so declaring a size is not enough by itself:
+
+- JAX jobs also get a memory fraction matching their request
+- The agent watches use per process and stops the job that exceeds its own request, not its neighbours
+- Where per-process readings are not available, `plan` reports packing as **not enforced**
+- `sendit smoke` measures real peak memory and suggests a value
+
+### 6.4 When things fail
+
+| What happened | What we do | Uses a retry? |
+|---|---|---|
+| Machine lost or spot machine reclaimed | Replace it. Resume elsewhere from the last checkpoint | No |
+| Machine fails 2 jobs in a row for its own reasons | Quarantine it and replace it | No |
+| Out of GPU memory while sharing | Run once more alone on a GPU | Yes |
+| Out of GPU memory while alone | Fail | No retry |
+| Timeout, with a new checkpoint since the last attempt | Resume | Yes |
+| Timeout, with no new checkpoint | Fail. It would only be paid for twice | No retry |
+| Error in user code | Fail and show the traceback | No retry |
+| Upload or download failed | Retry the transfer, keep the source file | No |
+
+A machine must pass a health check before it gets work. A dead machine stops receiving jobs after its first missed heartbeat window, so it cannot drain the queue. Replacements are limited by the budget and by `max_replacements` (default: twice the machine count).
+
+Each attempt has a number. Results from an older attempt are refused after a newer one starts.
+
+### 6.5 Adding work while running
+
+A plan can grow but never change: new jobs may be added, and existing jobs are never edited. This supports early stopping, random search and evolutionary search through `SearchPort`. Each addition records which finished jobs led to it. A plan marked `fixed = true` refuses additions, and 0002 builds on that.
 
 ---
 
-### Use Case 1: Zero-Spend Static Verification, Checksums & Cost Plan (`sendit plan`)
+## 7. Money and cleanup
 
-Before touching any compute or spending a cent, `sendit plan` parses both TOML files into immutable domain objects, verifies every local dataset's SHA-256 against its pinned hash, compiles the complete multi-wave DAG, checks for cycles and format mismatches, computes round-robin slot packing, and checks the worst-case lease ceiling against `max_budget_usd`.
+### 7.1 Budgets
 
-```bash
-$ sendit plan study.toml --target targets/runpod-5090.toml
-```
+- `max_budget_usd` is required for any paid target
+- Spend counts every machine from request to confirmed release, including replacements
+- A lease with `renew = true` extends only when spend so far, plus the next period for every machine, fits the budget. This replaces the old 24-hour limit
+- At 80% of budget the user is told. Before the ceiling, jobs get a signal to save a checkpoint and stop
+- `max_hourly_usd_per_node` rejects expensive machines, and the real price is recorded at launch
+- Storage and network charges are estimated separately and labelled as estimates
+
+### 7.2 Four independent ways a machine gets stopped
+
+1. **Normal teardown** by the coordinator, followed by checking the provider's list
+2. **The agent's lease clock,** which works with no network
+3. **A provider-side timer,** where one exists
+4. **The reaper,** which runs every few minutes and compares the provider's list with the ledger
+
+| Provider | Provider-side timer | Note |
+|---|---|---|
+| Runpod | [`stopAt`](https://docs.runpod.io/pods/pod-lifecycle.md) on the pod | It **stops** the pod and does not delete it. Volume storage keeps billing, so the reaper must delete it |
+| AWS | None confirmed yet | [`InstanceInitiatedShutdownBehavior=terminate`](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/Using_ChangingInstanceInitiatedShutdownBehavior.html) turns the agent's shutdown into a termination. EventBridge Scheduler is a candidate to test |
+| Fly.io | No lifetime setting found | Use [`auto_destroy`](https://docs.fly.io/machines/api/machines-resource) with the agent as the main process, so the machine goes when the agent exits |
+| Through SkyPilot | None documented | Use autodown with `wait_for: none`. [Its timer runs on the machine](https://docs.skypilot.ai/en/latest/reference/auto-stop.html), so it does not count as provider-side |
+
+`plan` shows which of the four are active for the chosen target.
+
+### 7.3 Knowing which machines are ours
+
+The name is written to the ledger **before** the machine is requested. Names look like `sendit-<owner>-<run>-<n>`. We use names because SkyPilot [ignores labels](https://docs.skypilot.ai/en/latest/reference/yaml-spec.html) outside AWS, GCP and Kubernetes. The reaper only touches names in our ledger or with our owner prefix. Other machines on the account are listed and never block a run, so two studies can run side by side.
+
+---
+
+## 8. Commands
+
+| Command | Does |
+|---|---|
+| `init`, `doctor` | Create a study. Check tools and credentials without printing secrets |
+| `plan` | Show jobs, reuse, time, cost and protections. Spends nothing |
+| `smoke` | Run the preflight and a tiny job on one real machine |
+| `run` | Start or resume. `--practice` for the small version, `--detach` to leave |
+| `status`, `logs`, `attach` | Watch a run from any machine |
+| `cancel` | Stop chosen jobs or a whole run, keeping finished results |
+| `down`, `reap` | Release a run's machines. Find and release leftovers |
+| `coordinator up / status / move / down` | Manage the always-on coordinator |
+| `check`, `freeze`, `amend`, `audit`, `report`, `data` | The rigor commands, defined in 0002 |
+
+Every command supports `--json` and has documented exit codes. `run` accepts `--request-id`, so repeating a call cannot launch twice. Without a terminal, a paid run needs an explicit `--max-usd`. These rules make the CLI safe for AI agents and CI. An MCP server comes later as a thin layer on top. It is read-only by default and can spend only up to a limit the user grants.
+
+### 8.1 `sendit plan`
 
 ```text
-╭─────────────────────── sendit Execution Plan (Zero-Spend Check) ───────────────────────╮
-│ Study           natural-prose-lfu-babilong                                             │
-│ Provider        runpod (gpu · 6 nodes × 1 GPU × 3 slots/GPU = 18 concurrent slots)     │
-│ Source Revision a94f10c8...d831 (deterministic SHA-256)                                │
-│ DAG Topology    54 jobs across 3 waves (18 jobs/wave -> 1.0 slot wave per DAG wave)    │
-│ Air-Gapped      False (2 pinned datasets verified locally via SHA-256)                 │
-│ Compiler Cache  /tmp/sendit_compiler_cache (VRAM prealloc disabled for shared GPU)     │
-│ Hard Lease Cap  10800s (3.00h) · Max Ceiling: $25.02 <= Budget Cap: $30.00             │
-╰────────────────────────────────────────────────────────────────────────────────────────╯
+$ sendit plan study.toml --target targets/runpod-5090.toml
+
+Study        natural-prose-lfu-babilong
+Machines     6 × 1 RTX 5090 (32 GB) through SkyPilot on Runpod
+Jobs         54 total: 30 phase1, 18 phase2, 6 merge
+Reuse        0 already done, 54 to run
+Packing      3 jobs per GPU by VRAM request, 18 at once
+Time         up to 2h 40m if every job hits its timeout (simulated, before retries)
+Lease        3h 00m, leaving 20m spare
+Cost         ceiling $25.02 of $30.00 budget
+Checkpoints  phase2 every 10m. phase1 and merge restart from zero
+Data         2 datasets, both match their SHA-256
+Protections  teardown yes · agent clock yes · provider timer NO · reaper yes
+Warning      coordinator is on this laptop: scheduling pauses if it sleeps
 ```
 
-```mermaid
-flowchart LR
-    TOML1["study.toml"] --> Parse["Strict Domain Parser"]
-    TOML2["targets/runpod-5090.toml"] --> Parse
-    Parse --> Hash["Verify Local Dataset SHA-256s"]
-    Parse --> Compile["Compile Matrix x Waves into ExecutionPlan"]
-    Compile --> Cycle["Topological Cycle & Format Check"]
-    Parse --> Budget["Verify Lease Ceiling <= Max Budget USD"]
-    Hash --> Report["Render Topology, Waves & Cost Table (Zero Cloud Calls)"]
-    Cycle --> Report
-    Budget --> Report
-```
+`plan` fails when the simulated time exceeds a lease that cannot renew, when the ceiling exceeds the budget, or when a job cannot fit on any machine. The simulation is an estimate. The lease and budget are the hard stops.
 
----
-
-### Use Case 2: Local CPU / GPU Practice Prototyping (`sendit run --practice`)
-
-While iterating on a new memory rule locally, `--practice` automatically clamps `seeds` to `practice_seeds`, applies `[practice_overrides]` (e.g., 4 ES generations and 2 training steps), isolates outputs inside `runs/<id>/practice` and `store_practice` (never polluting confirmatory results), and enforces single-thread BLAS/XLA CPU isolation (`OMP_NUM_THREADS=1`, etc.) across local cores.
-
-```bash
-$ sendit run study.toml --target targets/local-cpu.toml --run-dir runs/0237 --practice
-```
-
-```mermaid
-flowchart TD
-    subgraph Seed1["Practice Slice: Seed 2371101 (Clamped Steps & Gens)"]
-        subgraph Wave1["Wave 1: Phase 1 Discovery & Tuning"]
-            P1A["p1_lfu"]
-            P1B["p1_panels"]
-            P1C["p1_slot_write_attn"]
-            P1D["p1_slot_no_vmag"]
-            P1E["p1_slot_sealed_occ"]
-        end
-        subgraph Wave2["Wave 2: Phase 2 Evaluation Tracks"]
-            T1["track1_prose"]
-            T2["track2_bpe"]
-            T3["track3_babilong"]
-        end
-        subgraph Wave3["Wave 3: Seed Aggregation"]
-            M1["merge_seed"]
-        end
-    end
-
-    P1A & P1B & P1C & P1D & P1E -->|"Typed Artifact Handoffs"| T1 & T2 & T3
-    T1 & T2 & T3 -->|"Typed Artifact Handoffs"| M1
-    M1 --> Store["Write-Once Practice Store (runs/0237/store_practice)"]
-    Store --> Summary["Render practice_report/summary.json & results.md"]
-```
-
----
-
-### Use Case 3: 15-Second Live 1-Node Cloud Smoke Test (`sendit smoke`)
-
-Before launching a 6-GPU fleet, `sendit smoke` provisions **1 ephemeral node** with a clamped 10-minute lease (~$0.01–$0.02), arms the detached in-guest self-destruct timer, uploads the deterministic source tarball, verifies GPU visibility and invariants via `[workspace.preflight]` (`--fast-self-test`), forcibly terminates the node in `finally:`, and asserts `verified_empty = true`.
-
-```bash
-$ sendit smoke study.toml --target targets/runpod-5090.toml --run-dir runs/0237-smoke
-```
+### 8.2 Life of a cloud run
 
 ```mermaid
 sequenceDiagram
     actor User
-    participant CLI as "sendit smoke"
-    participant Guard as "Clean-Fleet Guard"
-    participant Cloud as "Cloud Control Plane (1 Pod)"
-    participant Guest as "Remote GPU Host (SSH)"
-    participant Journal as "Fleet Journal"
+    participant C as Coordinator
+    participant P as Provider
+    participant A as Agent
+    participant B as Blob store
 
-    User->>CLI: sendit smoke study.toml --target runpod-5090.toml
-    CLI->>Guard: list_instances() -> verify no stray active pods
-    CLI->>Journal: write lease.json (1 node, 600s cap, max $0.23)
-    CLI->>Cloud: create_instance(count=1, min_cuda=12.8)
-    Cloud-->>CLI: SSH endpoint ready
-    CLI->>Guest: arm detached guest lease watchdog (sleep 600 -> self-delete)
-    CLI->>Journal: write hosts.json
-    CLI->>Guest: stage deterministic code bundle + init compiler cache
-    CLI->>Guest: run preflight gate (--fast-self-test: CUDA + invariants)
-    Guest-->>CLI: preflight PASSED (14.2s)
-    CLI->>Cloud: finally: delete_instance() + poll until 0 alive
-    Cloud-->>CLI: verified_empty = true
-    CLI->>Journal: write closed.json (estimated_usd=$0.018, verified_empty=true)
-    CLI-->>User: Smoke PASSED & verified empty
+    User->>C: sendit run --detach
+    C->>C: check budget, write machine names to ledger
+    C->>P: request machines
+    P-->>C: ready
+    C->>A: start agent and lease clock, then health check
+    User--xC: laptop closes
+    C->>A: job and input hashes
+    A->>B: fetch code, data and parent files
+    A->>B: checkpoints and logs while running
+    A->>B: final outputs
+    A-->>C: finished, with output hashes
+    C->>C: verify and commit
+    C->>A: scratch may be deleted
+    C->>P: release machines, confirm none remain
+    User->>C: sendit status
 ```
 
 ---
 
-### Use Case 4: Full Multi-GPU + Shared-GPU Cloud Run with Incremental Checkpoints & Resume (`sendit run`)
+## 9. SkyPilot: how we use it and how we replace it
 
-In the full confirmatory campaign, `sendit` provisions 6 parallel GPU pods (`1 GPU/pod × 3 concurrent slots/GPU = 18 slots`). Each GPU runs multiple independent stages of a seed **simultaneously** without VRAM collisions (`XLA_PYTHON_CLIENT_PREALLOCATE=false`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`) while sharing `/tmp/sendit_compiler_cache` so compiled kernels are reused immediately across slots. As each stage finishes, primary results and sidecar checkpoint bundles (`audit_bundle`) commit atomically to local disk—so an interrupted run resumes from already-committed checkpoints automatically.
+### 9.1 The adapter
 
-```bash
-$ sendit run study.toml --target targets/runpod-5090.toml --run-dir runs/0237
-```
+- Lives in `sendit.adapters.providers.skypilot` and installs with `sendit[skypilot]`
+- `deeplint` bans `import sky` everywhere else
+- Pinned to one minor version. Upgrades must pass the provider test suite
+- One SkyPilot cluster per machine group, started with our agent as the setup step
+- Its calls [return request IDs](https://docs.skypilot.ai/en/latest/reference/async.html), which map onto our asynchronous `AllocationPort`
+- `max_hourly_cost` is passed through. SkyPilot documents no total budget, so §7 does that work
+- SkyPilot names, types and IDs never appear in job IDs, commits or study files. The ledger keeps them in one opaque provider field
 
-```mermaid
-flowchart TB
-    subgraph Coord["Local Coordinator (Laptop / Workstation)"]
-        Sched["Topological DAG Scheduler (54 Jobs)"]
-        Store["Write-Once Atomic Store + Sidecar Bundles"]
-        Journal["Audit Receipts (lease.json / hosts.json / closed.json)"]
-    end
+### 9.2 Features we do not use
 
-    subgraph Pod0["Pod 0 · RTX 5090 (CUDA_VISIBLE_DEVICES=0)"]
-        Cache0["Shared Compiler Cache (/tmp/sendit_compiler_cache)"]
-        Slot00["Slot 0 (XLA prealloc=false, threads=1)"]
-        Slot01["Slot 1 (XLA prealloc=false, threads=1)"]
-        Slot02["Slot 2 (XLA prealloc=false, threads=1)"]
-        Slot00 & Slot01 & Slot02 --- Cache0
-    end
+| SkyPilot feature | Why not | Ours |
+|---|---|---|
+| Managed jobs and recovery | We would have to rebuild recovery later | Scheduler and checkpoints (§6) |
+| Pools and job groups | Same, and [each pool worker runs one job at a time](https://docs.skypilot.ai/en/latest/examples/pools.html) | GPU packing (§6.3) |
+| Bucket mounts and file mounts | They would leak into stored results | Blob store (§4) |
+| Its logs, queue and dashboard | They would split the record in two | Ledger and `sendit logs` |
 
-    subgraph PodN["Pods 1..5 · RTX 5090 (Identical 3-Slot Shared-GPU Layout)"]
-        CacheN["Shared Compiler Cache"]
-        SlotN0["Slots 0..2 per GPU"]
-        SlotN0 --- CacheN
-    end
+This gives up some free features now. It keeps replacement down to one adapter per provider.
 
-    Sched -->|"NDJSON RequestFrame over SSH"| Slot00 & Slot01 & Slot02
-    Sched -->|"NDJSON RequestFrame over SSH"| SlotN0
-    Slot00 & Slot01 & Slot02 -->|"Live Progress + Result + Tarred Sidecars"| Store
-    SlotN0 -->|"Live Progress + Result + Tarred Sidecars"| Store
-    Coord -->|"finally: forced teardown & active 0-pod check"| Journal
-```
-
----
-
-### Use Case 5: Zero-Code Cloud Portability Across Fly.io CPU & AWS GPU (`sendit run --target ...`)
-
-Because studies depend strictly on `StudyPort` and `ExecutionPlan`, moving an air-gapped Phase-1 ES study to 4 × 16-vCPU Fly.io machines—or migrating a 6-GPU Runpod study to AWS EC2 `g6e` instances—requires **zero changes** to study code or `study.toml`. Only the `--target` preset changes:
-
-```bash
-# Run air-gapped CPU evolutionary search across 4 x 16-vCPU Fly.io machines (24 slots)
-$ sendit run es_discovery.toml --target targets/fly-cpu.toml --run-dir runs/es-fly
-
-# Run full GPU Transformer campaign on AWS EC2 instead of Runpod
-$ sendit run study.toml --target targets/aws-g6e.toml --run-dir runs/0237-aws
-```
+### 9.3 Replacement order
 
 ```mermaid
 flowchart LR
-    Study["Unchanged study.toml + Pure Science Code"] --> Engine["sendit Application Engine"]
-    Engine --> Port["FleetProviderPort (Hexagonal Boundary)"]
-
-    Port -->|"--target local-cpu.toml"| Local["Local Subprocess / In-Process Adapter"]
-    Port -->|"--target local-gpu.toml"| LocalGPU["Local Multi-GPU Shared-Cache Adapter"]
-    Port -->|"--target fly-cpu.toml"| Fly["Fly.io Machine Adapter (/bin/sleep Lease)"]
-    Port -->|"--target runpod-5090.toml"| Runpod["Runpod Pod Adapter (Guest Watchdog Lease)"]
-    Port -->|"--target aws-g6e.toml"| AWS["AWS EC2 Adapter (UserData Shutdown Lease)"]
+    A["Local + Fly.io<br/>native from day one"] --> B["Runpod native"]
+    B --> C["AWS native"]
+    C --> D["Slurm native"]
+    D --> E["Kubernetes native"]
+    E --> F["SkyPilot leaves<br/>the main package"]
 ```
+
+Runpod goes first because it is the GPU provider in daily use. Slurm and Kubernetes go last because they need real clusters to test on.
+
+### 9.4 When a native adapter takes over
+
+All five must pass, and the results go in the repository:
+
+1. **Same tests.** It passes the full provider suite, including every failure drill in §11
+2. **Same results.** One reference study gives the same job IDs and equivalent outputs through both backends
+3. **No leaks.** 100 scripted create-and-kill cycles leave zero machines. This only shows the leak rate is below about 3%, so the reaper stays on
+4. **At least as fast.** Median time from `run` to first job is no worse than through SkyPilot over 20 launches
+5. **Better in one way that matters,** such as a real provider-side timer or faster recovery
+
+Then the native backend becomes the default for that provider. SkyPilot stays selectable for one release and is removed for that provider after it.
+
+**The end:** when all four native adapters are the default, the SkyPilot adapter moves out of the main package. If nobody needs it for clouds we do not cover, we delete it.
+
+**The warning sign:** if a feature request can only be met by using more of SkyPilot, we build the native version or say no.
 
 ---
 
-### Use Case 6: Independent Multi-Core Zero-Framework CPU Audit (`sendit audit`)
+## 10. Security
 
-After cloud GPUs finish training and their float32/float64 sidecar checkpoints are committed locally, `sendit audit` spawns fresh `spawn`-context local CPU worker processes across `N` cores (e.g., 6 cores with single-thread BLAS hygiene). Every worker asserts **before import, after import, and after execution** that `sys.modules` contains zero forbidden accelerator frameworks (`jax`, `torch`), replays checkpoints in independent float64 reference math, and writes `audit.json` (`allow_nan=False`).
+- **Host identity.** Each machine's SSH host key is recorded at first contact and must match afterwards. Turning host checks off is not allowed
+- **Secrets.** Study files list names only. Values come from the environment or system keychain, go to the agent over the encrypted link, live in memory and are masked in logs. They never enter a plan, ledger, job ID or code bundle
+- **Provider keys never reach a job machine.** Teardown from inside uses machine shutdown, not a cloud API key
+- **The coordinator is the most sensitive part,** because it holds provider and store credentials. `coordinator up` copies only the ones listed in `sendit.toml`, and `doctor` warns when a key is broader than needed, where the provider lets us check
+- **Coordinator tokens** can be read-only, submit with a spending limit, or admin. They can expire and be revoked, and only a hash is stored. All traffic uses TLS or an SSH tunnel
+- **Storage links** are short-lived and limited to one run
+- **Code bundles** are scanned for likely secrets and unexpected data files before upload
+- **Images** are named by digest. Tags are allowed only in practice runs
 
-```bash
-$ sendit audit study.toml --run-dir runs/0237
-```
-
-```mermaid
-flowchart LR
-    Store["Committed Store & Sidecars (runs/0237/store)"] --> Coordinator["sendit audit Coordinator"]
-    Coordinator -->|"multiprocessing spawn (clean sys.modules)"| W1["Core 1: Seed 2371101"]
-    Coordinator -->|"multiprocessing spawn (clean sys.modules)"| W2["Core 2: Seed 2371102"]
-    Coordinator -->|"multiprocessing spawn (clean sys.modules)"| W6["Cores 3..6: Seeds 2371103..06"]
-
-    subgraph Guard["Per-Process Isolation Gate"]
-        G1["Assert jax, torch not in sys.modules (pre/post)"]
-    end
-
-    W1 & W2 & W6 --> G1
-    G1 --> Verdict["Aggregate Max |diff| & Gate Pass/Fail -> runs/0237/audit.json"]
-```
+**Data isolation has two honest levels.** `declared` means only the listed datasets were sent and the code bundle holds no unlisted data files. `enforced` also blocks network access from the experiment process. Providers that cannot block it report `declared`. The words "air-gapped" and "provable" are gone, because the first revision checked only that the dataset list was empty.
 
 ---
 
-## 5. Additional Recommended Engineering & Research-Integrity Rules
+## 11. Tests that must exist
 
-Beyond Hexagonal Architecture, Type-Driven Development, DRY Google-docstrings, and Conventional Commits, `sendit` codifies five additional rules learned from scaling `07-btsp` through Study 0237:
+Unit tests are assumed. These drills are what make the promises true. Each one runs on the local provider in CI, and on real providers before release.
 
-1. **Mechanical Boundary Enforcement (`deeplint` + Import Tests):** Architectural layers erode unless enforced in CI. Neither `domain`, `ports`, nor `application` may import concrete adapters, CLI libraries (`typer`, `rich`), or numerical frameworks (`numpy`, `jax`, `torch`).
-2. **Air-Gap by Construction:** Remote synthetic discovery jobs declare `datasets = ()`; `WorkspaceManifest.is_air_gapped` is recorded in `lease.json` so benchmark virginity is machine-verifiable.
-3. **Dual-Ended Lease Watchdogs & Verified-Empty Teardown:** Never rely solely on a client `finally:` block to stop hourly cloud billing. Every cloud instance arms an in-guest self-termination timer on boot, and cleanup actively re-queries the provider API until zero managed instances remain alive (`verified_empty = true`).
-4. **No NaN/Inf Serialization & Content-Addressed Provenance:** All JSON summaries and audit artifacts enforce `allow_nan=False`, and every write-once job commit records the exact `ExecutionPlan` SHA-256 plus all parent commit digests so stale artifacts can never silently mix with modified code or configs.
-5. **Process-Spawned Framework Isolation for Audits:** Independent verification runs in freshly spawned Python processes (`multiprocessing.get_context("spawn")`) that actively reject `jax` or `torch` in `sys.modules` before and after execution.
+| Drill | Must be true afterwards |
+|---|---|
+| Kill the client mid-run | The run finishes |
+| Kill the coordinator, then restart it | No finished work is repeated. Running jobs reconnect |
+| Delete the coordinator's disk mid-run | A new coordinator restores from the store, and the run finishes |
+| Move the coordinator to another host mid-run | The run finishes. The old one can no longer give orders |
+| Connect a clean machine with only a URL and a token | `plan`, `run` and `status` work |
+| Kill a machine mid-job | The job resumes from its last checkpoint. No other job fails because of it |
+| Make 1 of 18 slots fail instantly | It is quarantined, and all jobs finish |
+| Cut the network during a checkpoint upload | The source file survives, and the upload completes later |
+| Crash between saving files and committing | A rerun commits cleanly |
+| Change one byte of a dataset | Only the stages that read it rerun |
+| Add one seed | Only that seed runs |
+| Check out the repository in another folder | Job IDs are identical |
+| Block the coordinator from the provider | Every machine is still gone after its lease |
+| Submit the same request twice | One launch happens |
+| Run out of budget | Checkpoints are saved, machines released, spend at or under the ceiling |
+
+---
+
+## 12. What this spec records for 0002
+
+Spec 0002 defines how `sendit` keeps experiments scientifically honest. That only works if the facts were captured, so 0001 records these for every run from the start:
+
+- Every attempt, including failed, cancelled and practice ones. Nothing is silently dropped
+- Params, axes, seed, code, environment, data and hardware for each job
+- Which jobs led to which later jobs
+- Every read of every dataset, by job and time
+- Metrics as numbers with steps, not only log text
+- Whether a run was practice, explore or confirm. Practice results use a separate store
+- Which arm of a comparison each job belongs to
+- Whether a person or an AI agent started it, and with which token
+- Model size and GPU hours, where known
+- A hash of the previous ledger entry, so later edits can be detected
+
+---
+
+## 13. Build order
+
+Each milestone ends with something you can run.
+
+| # | Build | Done when |
+|---|---|---|
+| 1 | Job IDs, new store, file passing, stage graph, typed axes | Phase 2 loads phase 1 weights locally. Adding a seed runs one seed |
+| 2 | Rust agent, shim, ledger, detach and attach, checkpoints | A local run survives `kill -9` of the CLI and of a job |
+| 3 | SkyPilot adapter, Fly.io adapter, blob store, budgets, reaper, remote coordinator with `fly` and `ssh` hosts | The §8.1 study finishes on Runpod with the laptop closed, using each host |
+| 4 | Resource requests, GPU packing, multi-machine jobs, spot recovery | A 2 × 8 GPU job survives losing a machine |
+| 5 | The rigor features in 0002, in the order it gives | The SwaSlot comparison runs from tuning to report |
+| 6 | Native Runpod | It passes §9.4 and becomes the default |
+| 7 | Search port, W&B and MLflow export, MCP server | An AI agent runs a budget-limited search unattended |
+| 8 | Native AWS, then Slurm, then Kubernetes | SkyPilot leaves the main package |
+
+### 13.1 What changes in the code we already have
+
+| Today | Change |
+|---|---|
+| `ExecutionPlan.digest()` guards the whole store | Per-job IDs. The store accepts many plans |
+| Dataset hashes are missing from job payloads, and absolute local paths are present | Hashes in, paths out |
+| `[[waves]]` with string-only axes | `[[stages]]` graph with typed axes |
+| `Artifact.data` carries all handoffs inside a 64 MiB frame | Small JSON plus blob references |
+| `CUDA_VISIBLE_DEVICES` is one device per slot | Resource requests and placement |
+| `LeasePolicy.lease_seconds` is capped at 24h | Renewable leases inside a budget |
+| `FailureKind.is_transient` includes timeouts | The policy in §6.4 |
+| Each worker loop keeps pulling jobs after its machine dies | Machine health, quarantine and replacement |
+| Provider names are a `Literal` repeated across layers | Provider plugins |
+| `FleetProviderPort` and `ProvisionedClusterPort` | `AllocationPort` and `NodeLinkPort` |
+| `sendit.worker` needs Python 3.12 and `pydantic` | Agent plus shim |
+| Sidecar transfer deletes the remote copy even when the download fails | Delete only after the hash is verified |
+| A crash between sidecar publish and commit blocks every rerun | The commit order in §4.2 |
+| SSH host checking is disabled | Recorded host keys |
+
+What stays: the ring structure, strict parsing, the `deeplint` policies, deterministic bundling and the write-once idea.
+
+---
+
+## 14. Open questions
+
+1. **Does SkyPilot's `wait_for: none` autodown fire on Runpod while a job is still running?** The documentation suggests it does. Test it before milestone 3
+2. **Can AWS give us a provider-side one-time terminate?** Test EventBridge Scheduler with `TerminateInstances`
+3. **Does `docs/lineage.md` belong here?** It documents the SwaSlot paper rather than this tool. Proposed: move it to that project
