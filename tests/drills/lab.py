@@ -238,3 +238,8 @@ class Lab:
 def titles(report, level=None):
     """Return the titles of a report's labels."""
     return {i["title"] for i in report["labels"] if level in (None, i["level"])}
+
+
+def my_test(differences, level):
+    """A test somebody might bring along."""
+    return level / 2, min(differences), max(differences)
