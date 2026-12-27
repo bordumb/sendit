@@ -1,6 +1,6 @@
 # 0003 · Checkpointing you actually use
 
-- **Status:** Draft (2026-12-27). Proposed design; not yet built.
+- **Status:** Built (2026-12-27). Implemented and verified with unit and end-to-end checkpoint drills.
 - **Scope:** Making step-based and time-based checkpointing effortless, deterministic, atomic, and verifiable across long cloud runs.
 - **Builds on:** [0001](0001_initial_spec.md) (wall-clock `checkpoint_every`, `save_checkpoint`, `resume`, graceful preemption) and [0002](0002_scientific_rigor.md) (reproducible ledger & checks).
 

@@ -50,6 +50,8 @@ pub struct OutputWanted {
 pub struct ResumePoint {
     pub step: i64,
     pub blob: BlobSource,
+    #[serde(default)]
+    pub phase: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -109,6 +111,18 @@ pub struct JobOrder {
     #[serde(default)]
     pub checkpoint_every: Option<u64>,
     #[serde(default)]
+    pub checkpoint_every_steps: Option<i64>,
+    #[serde(default = "default_true")]
+    pub checkpoint_on_preempt: bool,
+    #[allow(dead_code)]
+    #[serde(default = "default_keep_last")]
+    pub checkpoint_keep_last: u32,
+    #[allow(dead_code)]
+    #[serde(default = "default_grace")]
+    pub checkpoint_grace_seconds: u64,
+    #[serde(default)]
+    pub checkpoint_stop_at: Option<i64>,
+    #[serde(default)]
     pub gpus: Vec<u32>,
     #[serde(default)]
     pub vram_limit_gb: Option<f64>,
@@ -129,6 +143,18 @@ pub struct JobOrder {
 
 fn no_launcher() -> String {
     "none".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_keep_last() -> u32 {
+    2
+}
+
+fn default_grace() -> u64 {
+    60
 }
 
 #[derive(Clone, Debug, Deserialize)]

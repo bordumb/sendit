@@ -148,18 +148,38 @@ def _fix(path: Path, reason: str, approve: str | None, *, yes: bool, json_: bool
 def check(
     study: StudyFile = Path("study.toml"),
     target: Annotated[str | None, typer.Option("--target", "-t", help="Target")] = None,
+    checkpoint: Annotated[
+        bool, typer.Option("--checkpoint", help="Run only the kill-and-resume checkpoint parity check")
+    ] = False,
     max_usd: Annotated[float | None, typer.Option(help="Never spend more than this")] = None,
     yes: Yes = False,
     json_: Json = False,
 ) -> int:
-    """Test the experiment's own code for leaks, broken scoring and hidden randomness."""
+    """Test the experiment's own code for leaks, broken scoring, hidden randomness and resume parity."""
+    from ...application.checks import judge_checkpoint_check
     from .app import launch
 
     with Client(study.parent) as client:
         loaded = Study.load(study)
-        report = client.plan_checks(loaded, client.target(target), max_usd=max_usd)
-        launch(client, report, detach=False, max_usd=max_usd, yes=yes, json_=json_, quiet=True)
-        found = client.call("check_results", study=loaded.document.study.name)
+        chosen_target = client.target(target)
+        found: list[dict[str, Any]] = []
+        if not checkpoint:
+            report = client.plan_checks(loaded, chosen_target, max_usd=max_usd)
+            launch(client, report, detach=False, max_usd=max_usd, yes=yes, json_=json_, quiet=True)
+            found = client.call("check_results", study=loaded.document.study.name)
+        if checkpoint or any(s.checkpoint is not None for s in loaded.document.stages):
+            ckpt_report = client.plan_checkpoint_check(loaded, chosen_target, max_usd=max_usd)
+            launch(
+                client,
+                ckpt_report,
+                detach=False,
+                max_usd=max_usd,
+                yes=yes,
+                json_=json_,
+                quiet=True,
+            )
+            ckpt_status = client.status(client.newest(ckpt_report.submission.request_id))
+            found.append(judge_checkpoint_check(ckpt_status).view())
     if json_:
         show.data(found)
     else:

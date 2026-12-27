@@ -59,6 +59,9 @@ class JobState:
     ranks_done: dict[int, dict[str, Any]] = field(default_factory=dict)
     checkpoint: dict[str, Any] | None = None
     checkpoint_attempt: int = 0
+    checkpoint_phase: str = ""
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    resumed_from: int | None = None
     result: dict[str, Any] | None = None
     failure: dict[str, Any] | None = None
     reused: bool = False
@@ -189,6 +192,7 @@ def _attempt_started(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     job.shared = any(place.shared for place in job.places)
     job.ranks_done = {}
     job.started_at = entry.time
+    job.resumed_from = data.get("resumed_from")
     job.non_finite_logged = {}
     job.non_finite_points = 0
 
@@ -220,6 +224,8 @@ def _checkpoint(run: RunState, _: Entry, data: dict[str, Any]) -> None:
     job = run.jobs[data["job_id"]]
     job.checkpoint = data
     job.checkpoint_attempt = data["attempt"]
+    job.checkpoint_phase = str(data.get("phase") or "")
+    job.checkpoints.append(data)
 
 
 def _job_done(run: RunState, entry: Entry, data: dict[str, Any]) -> None:

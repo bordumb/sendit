@@ -376,6 +376,45 @@
           "default": null,
           "title": "Checkpoint Every"
         },
+        "checkpoint_every_steps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checkpoint Every Steps"
+        },
+        "checkpoint_grace_seconds": {
+          "default": 60,
+          "title": "Checkpoint Grace Seconds",
+          "type": "integer"
+        },
+        "checkpoint_keep_last": {
+          "default": 2,
+          "title": "Checkpoint Keep Last",
+          "type": "integer"
+        },
+        "checkpoint_on_preempt": {
+          "default": true,
+          "title": "Checkpoint On Preempt",
+          "type": "boolean"
+        },
+        "checkpoint_stop_at": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checkpoint Stop At"
+        },
         "code": {
           "anyOf": [
             {
@@ -771,6 +810,11 @@
       "properties": {
         "blob": {
           "$ref": "#/$defs/BlobSource"
+        },
+        "phase": {
+          "default": "",
+          "title": "Phase",
+          "type": "string"
         },
         "step": {
           "title": "Step",

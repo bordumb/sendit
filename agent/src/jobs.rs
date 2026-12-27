@@ -102,6 +102,14 @@ impl Handle {
         }
     }
 
+    pub fn ask_for_stopping(&self, reason: &str, checkpoint: bool) {
+        let msg = json!({ "type": "stopping", "reason": reason, "checkpoint": checkpoint });
+        let line = format!("{msg}\n");
+        for rank in self.ranks.lock().unwrap().iter_mut() {
+            let _ = rank.write_all(line.as_bytes());
+        }
+    }
+
     pub fn note_gpu_busy(&self, percent: f64) {
         let mut busy = self.gpu_busy.lock().unwrap();
         *busy = (busy.0 + 1, busy.1 + percent);
@@ -128,7 +136,7 @@ impl Handle {
 enum Said {
     Hello,
     Metric(Value),
-    CheckpointAt(f64),
+    CheckpointAt(f64, bool),
     Result(Value),
     Error(Problem),
 }
@@ -376,6 +384,10 @@ fn context(order: &JobOrder, work: &Work) -> Value {
         "scratch_dir": work.scratch,
         "resume_from": work.resume,
         "resume_step": order.resume.as_ref().map_or(0, |r| r.step),
+        "resume_phase": order.resume.as_ref().map_or("", |r| r.phase.as_str()),
+        "checkpoint_every_steps": order.checkpoint_every_steps,
+        "checkpoint_on_preempt": order.checkpoint_on_preempt,
+        "checkpoint_stop_at": order.checkpoint_stop_at,
         "launcher": order.launcher,
         "ranks": {
             "node_rank": order.ranks.node_rank,
@@ -497,7 +509,7 @@ fn supervise(
     }
 
     let (tell, hear) = channel::<Said>();
-    let (upload, uploads) = channel::<(i64, BlobSource)>();
+    let (upload, uploads) = channel::<(i64, String, BlobSource)>();
     let finishing = Arc::new(AtomicBool::new(false));
     let uploader = {
         let (agent, id, attempt) = (agent.clone(), order.job_id.clone(), order.attempt);
@@ -530,7 +542,7 @@ fn watch(
     pid: i32,
     tell: &Sender<Said>,
     hear: &Receiver<Said>,
-    upload: Sender<(i64, BlobSource)>,
+    upload: Sender<(i64, String, BlobSource)>,
     mut compiles: bool,
 ) -> Result<Value, Problem> {
     let order = watcher.order;
@@ -558,7 +570,16 @@ fn watch(
                     looked = f64::MIN;
                     watcher.metrics.push(point);
                 }
-                Said::CheckpointAt(at) => checkpoint_at = at,
+                Said::CheckpointAt(at, stop_after) => {
+                    checkpoint_at = at;
+                    if stop_after && stopping.is_none() {
+                        end_politely(pid, 5.0);
+                        return Err(Problem::new(
+                            "timeout",
+                            "checkpoint check: stopped after checkpoint to test resume",
+                        ));
+                    }
+                }
                 Said::Result(value) => result = Some(value),
                 Said::Error(error) => {
                     // The first error explains the rest.
@@ -587,7 +608,7 @@ fn watch(
                     Ok(Said::Error(error)) => problem = Some(error),
                     Ok(Said::Metric(point)) => watcher.metrics.push(point),
                     Ok(Said::Hello) => greeted = true,
-                    Ok(Said::CheckpointAt(_)) => {}
+                    Ok(Said::CheckpointAt(_, _)) => {}
                     Err(_) if order.ranks.node_rank > 0 && status == Exit::Code(0) => break,
                     Err(_) => {}
                 }
@@ -601,9 +622,8 @@ fn watch(
         if stopping.is_none()
             && let Some(stop) = handle.stop.lock().unwrap().clone()
         {
-            if stop.checkpoint {
-                handle.ask_for_checkpoint();
-            }
+            let want_ckpt = stop.checkpoint && order.checkpoint_on_preempt;
+            handle.ask_for_stopping(&stop.reason, want_ckpt);
             stopping = Some((now, now + stop.grace, stop));
         }
         if let Some((asked, deadline, stop)) = &stopping {
@@ -668,7 +688,7 @@ fn serve_rank(
     context: &Value,
     handle: &Arc<Handle>,
     tell: &Sender<Said>,
-    upload: &Sender<(i64, BlobSource)>,
+    upload: &Sender<(i64, String, BlobSource)>,
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     writeln!(stream, "{context}")?;
@@ -693,21 +713,32 @@ fn serve_rank(
                 })),
                 "checkpoint" => {
                     let step = message["step"].as_i64().unwrap_or(0);
+                    let phase = text("phase");
+                    let stop_after = message["stop_after"].as_bool().unwrap_or(false);
                     let saved = agent.blobs.store_path(Path::new(&text("path")));
                     let answer = match &saved {
                         Ok(_) => json!({ "type": "checkpoint_saved" }),
-                        Err(e) => json!({ "type": "checkpoint_saved", "error": e.to_string() }),
+                        Err(e) => {
+                            let full = e.raw_os_error() == Some(libc::ENOSPC);
+                            let msg = if full {
+                                format!("DISK_FULL: no space left on device: {e}")
+                            } else {
+                                e.to_string()
+                            };
+                            json!({ "type": "checkpoint_saved", "error": msg })
+                        }
                     };
                     let _ = writeln!(stream, "{answer}");
                     let Ok(blob) = saved else { continue };
-                    let _ = upload.send((step, blob));
-                    Said::CheckpointAt(clock::steady())
+                    let _ = upload.send((step, phase, blob));
+                    Said::CheckpointAt(clock::steady(), stop_after)
                 }
                 "result" => Said::Result(message["result"].clone()),
                 "error" => Said::Error(Problem {
                     kind: match message["kind"].as_str().unwrap_or("") {
                         "gpu_memory" => "gpu_memory",
                         "node_fault" => "node_fault",
+                        "disk_full" => "disk_full",
                         "invalid_output" => "invalid_output",
                         _ => "user_error",
                     },
@@ -728,7 +759,7 @@ fn serve_rank(
 fn send_checkpoints(
     agent: &Agent,
     job: (&str, u32),
-    uploads: &Receiver<(i64, BlobSource)>,
+    uploads: &Receiver<(i64, String, BlobSource)>,
     finishing: &AtomicBool,
 ) {
     let mut previous: HashSet<String> = HashSet::new();
@@ -736,12 +767,16 @@ fn send_checkpoints(
         while let Ok(newer) = uploads.try_recv() {
             next = newer;
         }
-        let (step, blob) = next;
+        let (step, phase, blob) = next;
         let give_up = || agent.expired() || finishing.load(Ordering::SeqCst);
         if agent.blobs.publish(&blob, job, &give_up).is_err() {
             continue;
         }
-        agent.events.emit("checkpoint", Some(job), json!({ "step": step, "blob": blob }));
+        let mut data = json!({ "step": step, "blob": blob });
+        if !phase.is_empty() {
+            data["phase"] = json!(phase);
+        }
+        agent.events.emit("checkpoint", Some(job), data);
         let mut current: HashSet<String> = HashSet::from([blob.sha256.clone()]);
         if blob.kind == "tree" {
             let files = agent.blobs.tree_files(&blob.sha256).unwrap_or_default();

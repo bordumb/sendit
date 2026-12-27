@@ -122,6 +122,8 @@ def _job(run: RunState, state: JobState) -> dict[str, Any]:
         "started_at": state.started_at,
         "ended_at": state.ended_at,
         "checkpoint_step": (state.checkpoint or {}).get("step"),
+        "checkpoint_phase": state.checkpoint_phase or None,
+        "resumed_from": state.resumed_from,
         "failure": failure
         and {key: failure.get(key) for key in ("kind", "message", "traceback", "reason")},
         "values": visible_values(run, state),

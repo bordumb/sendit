@@ -187,6 +187,14 @@ def _settings_payload(document: StudyDocument) -> dict[str, Any]:
         raw["confirm"] = confirm
     # Datasets are hashed separately under `data` so diffs report `data` cleanly.
     raw.pop("datasets", None)
+    # Checkpoint cadence/retention is infrastructure, not experimental logic.
+    cleaned_stages = []
+    for stage in raw.get("stages", ()):
+        stage_copy = dict(stage)
+        stage_copy.pop("checkpoint", None)
+        stage_copy.pop("checkpoint_every", None)
+        cleaned_stages.append(stage_copy)
+    raw["stages"] = cleaned_stages
     # Lock/python/image are hashed separately under `packages` so diffs report `packages` cleanly.
     env = dict(raw["environment"])
     raw["environment"] = {"env": env.get("env", {})}

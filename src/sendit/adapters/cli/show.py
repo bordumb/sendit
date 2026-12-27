@@ -142,7 +142,11 @@ def _detail(job: dict[str, Any]) -> str:
     elif job["values"]:
         notes.append("  ".join(f"{k}={v:.6g}" for k, v in list(job["values"].items())[:3]))
     elif job["checkpoint_step"]:
-        notes.append(f"checkpoint at step {job['checkpoint_step']}")
+        phase = job.get("checkpoint_phase")
+        if phase:
+            notes.append(f"checkpoint {phase} step {job['checkpoint_step']}")
+        else:
+            notes.append(f"checkpoint at step {job['checkpoint_step']}")
     if bad := job.get("non_finite"):
         notes.append("non-finite: " + ", ".join(f"{k}={v}" for k, v in sorted(bad.items())[:3]))
     if logged := job.get("non_finite_logged"):

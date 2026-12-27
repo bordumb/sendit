@@ -105,6 +105,17 @@ class OrderBuilder:
         checkpoint = state.checkpoint
         study_wide = self._scope(run.document, job) == "study"
         group = self._compile_group(run.document, job)
+        stage_spec = next((s for s in run.document.stages if s.name == job.stage), None)
+        ckpt_cfg = stage_spec.effective_checkpoint if stage_spec is not None else None
+        stop_at: int | None = None
+        if (
+            run.submission.purpose == "checkpoint_check"
+            and state.attempt == 1
+            and state.job.kind is JobKind.CHECK
+        ):
+            raw_stop = job.params.get("__checkpoint_stop_at")
+            if isinstance(raw_stop, int) and raw_stop >= 1:
+                stop_at = raw_stop
         return JobOrder(
             job_id=job.id,
             key=job.key,
@@ -116,7 +127,7 @@ class OrderBuilder:
             seed=job.seed,
             seeds=split_seed(job.seed),
             axes=job.axes,
-            params=job.params,
+            params={k: v for k, v in job.params.items() if k != "__checkpoint_stop_at"},
             arm=job.arm,
             mode=run.mode.value,
             code=self.code(run, job.software.code),
@@ -130,9 +141,18 @@ class OrderBuilder:
             outputs=tuple(OutputWanted(name=o.name, path=o.path) for o in job.outputs),
             resume=None
             if checkpoint is None
-            else ResumePoint(step=checkpoint["step"], blob=self.source(blob(checkpoint["blob"]))),
+            else ResumePoint(
+                step=checkpoint["step"],
+                blob=self.source(blob(checkpoint["blob"])),
+                phase=str(checkpoint.get("phase") or ""),
+            ),
             timeout=job.timeout,
-            checkpoint_every=job.checkpoint_every,
+            checkpoint_every=ckpt_cfg.every if ckpt_cfg is not None else job.checkpoint_every,
+            checkpoint_every_steps=ckpt_cfg.every_steps if ckpt_cfg is not None else None,
+            checkpoint_on_preempt=ckpt_cfg.on_preempt if ckpt_cfg is not None else True,
+            checkpoint_keep_last=ckpt_cfg.keep_last if ckpt_cfg is not None else 2,
+            checkpoint_grace_seconds=ckpt_cfg.grace_seconds if ckpt_cfg is not None else 60,
+            checkpoint_stop_at=stop_at,
             gpus=place.gpus,
             vram_limit_gb=limit,
             memory_fraction=limit / per_gpu if limit and per_gpu else None,

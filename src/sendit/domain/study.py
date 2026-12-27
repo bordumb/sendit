@@ -169,6 +169,18 @@ class Launcher(StrEnum):
     JAX = "jax"
 
 
+class CheckpointConfig(DomainModel):
+    """Step-based, wall-clock, and preemption checkpointing policy for a stage."""
+
+    every: Seconds | None = None
+    every_steps: int | None = Field(default=None, ge=1)
+    keep_last: int = Field(default=2, ge=1, le=100)
+    keep_best: bool = False
+    on_preempt: bool = True
+    keep_after_done: bool = False
+    grace_seconds: Seconds = 60
+
+
 class Stage(DomainModel):
     """One step of a study, run once per partition or once per study."""
 
@@ -181,6 +193,7 @@ class Stage(DomainModel):
     resources: Resources = Resources()
     timeout: Seconds = 3600
     checkpoint_every: Seconds | None = None
+    checkpoint: CheckpointConfig | None = None
     launcher: Launcher = Field(default=Launcher.NONE, strict=False)
     share_compiled: bool = True
     compile_wait: Seconds = 300
@@ -194,12 +207,32 @@ class Stage(DomainModel):
         _unique(self.task_names, f"task in stage {self.name!r}")
         _unique(tuple(o.name for o in self.outputs), f"output in stage {self.name!r}")
         _unique(self.params, f"param in stage {self.name!r}")
+        if (
+            self.checkpoint_every is not None
+            and self.checkpoint is not None
+            and self.checkpoint.every is not None
+            and self.checkpoint.every != self.checkpoint_every
+        ):
+            raise ValueError(
+                f"stage {self.name!r}: set either checkpoint_every or checkpoint.every, not both"
+            )
         for ref in self.inputs:
             if ref.count(".") != 1:
                 raise ValueError(f"input {ref!r} must look like 'stage.output'")
         if self.resources.nodes > 1 and self.launcher is Launcher.NONE:
             raise ValueError(f"stage {self.name!r} uses several machines, so it needs a launcher")
         return self
+
+    @property
+    def effective_checkpoint(self) -> CheckpointConfig | None:
+        """Resolved checkpoint policy combining `[stages.checkpoint]` and `checkpoint_every`."""
+        if self.checkpoint is not None:
+            if self.checkpoint.every is None and self.checkpoint_every is not None:
+                return self.checkpoint.model_copy(update={"every": self.checkpoint_every})
+            return self.checkpoint
+        if self.checkpoint_every is not None:
+            return CheckpointConfig(every=self.checkpoint_every)
+        return None
 
     @property
     def task_names(self) -> tuple[str, ...]:

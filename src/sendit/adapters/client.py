@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
-from ..application.checks import check_jobs
+from ..application.checks import check_jobs, checkpoint_check_jobs
 from ..application.compiler import DataPieces, Selection, dataset_paths, gather_facts
 from ..application.forecast import Forecast, forecast
 from ..application.planning import build_submission, environment_build, lock_build, upload_code
@@ -164,8 +164,19 @@ class Report:
     def _checkpoints(self) -> str:
         every: dict[str, str] = {}
         for stage in self.submission.document.stages:
-            wait = stage.checkpoint_every
-            every[stage.name] = f"every {format_duration(wait)}" if wait else ""
+            cfg = stage.effective_checkpoint
+            if cfg is None:
+                every[stage.name] = ""
+                continue
+            pieces: list[str] = []
+            if cfg.every_steps is not None:
+                pieces.append(f"{cfg.every_steps} steps")
+            if cfg.every is not None:
+                pieces.append(format_duration(cfg.every))
+            cadence = "every " + " or ".join(pieces) if pieces else "on preempt"
+            if stage.checkpoint is not None:
+                cadence += f" (keep {cfg.keep_last})"
+            every[stage.name] = cadence
         saving = [f"{name} {text}" for name, text in every.items() if text]
         restart = [name for name, text in every.items() if not text]
         text = ", ".join(saving)
@@ -431,6 +442,16 @@ class Client:
         facts = gather_facts(study.document, study.root, self.sealed(study.document))
         jobs = check_jobs(study.document, facts)
         return self.plan(study, target, Selection(), jobs=jobs, purpose="check", **options)
+
+    def plan_checkpoint_check(
+        self, study: Study, target: Target, *, stop_at: int | None = None, **options: Any
+    ) -> Report:
+        """Plan an uninterrupted vs killed-and-resumed checkpoint parity check."""
+        facts = gather_facts(study.document, study.root, self.sealed(study.document))
+        jobs = checkpoint_check_jobs(study.document, facts, stop_at=stop_at)
+        return self.plan(
+            study, target, Selection(mode=Mode.PRACTICE), jobs=jobs, purpose="checkpoint_check", **options
+        )
 
     # Freezing, sealing and reporting
 

@@ -57,6 +57,7 @@ class ResumePoint(DomainModel):
 
     step: int
     blob: BlobSource
+    phase: str = ""
 
 
 class RankPlan(DomainModel):
@@ -106,6 +107,11 @@ class JobOrder(DomainModel):
     resume: ResumePoint | None = None
     timeout: int = Field(ge=1)
     checkpoint_every: int | None = None
+    checkpoint_every_steps: int | None = None
+    checkpoint_on_preempt: bool = True
+    checkpoint_keep_last: int = 2
+    checkpoint_grace_seconds: int = 60
+    checkpoint_stop_at: int | None = None
     gpus: tuple[int, ...] = ()
     vram_limit_gb: float | None = None
     memory_fraction: float | None = None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -15,7 +16,7 @@ from typing import Any
 
 from ..domain.budget import BudgetAction, can_afford, next_action
 from ..domain.failure import Attempt, Decision, FailureKind, decide
-from ..domain.jobs import Commit, Job, Plan
+from ..domain.jobs import BlobKind, Commit, Job, Plan
 from ..domain.ledger import SYSTEM, Actor, EntryType
 from ..domain.placement import NodeShape, Running, load_of, place
 from ..domain.primitives import canonical_digest, format_duration, plain
@@ -37,7 +38,7 @@ from ..ports.nodes import (
 from ..ports.search import SearchPort
 from ..ports.secrets import SealedDataPort, SecretVault
 from ..ports.storage import BlobStorePort
-from .commits import CommitOutcome, CommitStore, CorruptCommitError
+from .commits import CommitOutcome, CommitStore, CorruptCommitError, read_tree
 from .compiled import CompiledPrograms
 from .orders import OrderBuilder
 from .plans import read_facts
@@ -1132,12 +1133,84 @@ class RunKeeper:
         if state.attempt != event.attempt or state.status is not JobStatus.RUNNING:
             return
         if event.type == "checkpoint":
-            ref = blob(event.data["blob"]).model_dump(mode="json")
-            self.record(EntryType.CHECKPOINT, {**facts, "step": event.data["step"], "blob": ref})
+            self._record_checkpoint(state, event)
         elif event.type == "failed":
             self._failed(state, session, event)
         elif event.type == "finished":
             self._finished(state, session, event, outcome)
+
+    def _record_checkpoint(self, state: JobState, event: AgentEvent) -> None:
+        """Verify checkpoint blobs exist before promoting, and enforce `keep_last` retention."""
+        raw_blob = event.data.get("blob")
+        if not isinstance(raw_blob, Mapping):
+            _log.warning("ignoring malformed checkpoint for %s", state.job.key)
+            return
+        try:
+            ref = blob(dict(raw_blob))
+        except (KeyError, TypeError, ValueError) as exc:
+            _log.warning("ignoring invalid checkpoint ref for %s: %s", state.job.key, exc)
+            return
+        if not self._blob_complete(ref):
+            _log.warning(
+                "checkpoint blob %s for %s is incomplete in store; keeping previous checkpoint",
+                ref.sha256[:12],
+                state.job.key,
+            )
+            return
+        payload: dict[str, Any] = {
+            "job_id": state.job.id,
+            "attempt": event.attempt,
+            "step": event.data["step"],
+            "blob": ref.model_dump(mode="json"),
+        }
+        if phase := str(event.data.get("phase") or ""):
+            payload["phase"] = phase
+        self.record(EntryType.CHECKPOINT, payload)
+        self._prune_old_checkpoints(state)
+
+    def _blob_complete(self, ref: Any) -> bool:
+        if not self._tools.blobs.has(ref.sha256):
+            return False
+        if ref.kind is BlobKind.TREE:
+            try:
+                children = read_tree(self._tools.blobs, ref)
+            except (OSError, ValueError):
+                return False
+            return all(self._tools.blobs.has(item.sha256) for item in children.values())
+        return True
+
+    def _blob_hashes(self, raw_blob: Mapping[str, Any]) -> set[str]:
+        ref = blob(dict(raw_blob))
+        hashes = {ref.sha256}
+        if ref.kind is BlobKind.TREE and self._tools.blobs.has(ref.sha256):
+            with contextlib.suppress(OSError, ValueError):
+                hashes |= {item.sha256 for item in read_tree(self._tools.blobs, ref).values()}
+        return hashes
+
+    def _prune_old_checkpoints(self, state: JobState) -> None:
+        """Drop unreferenced checkpoint blobs beyond `keep_last` for this job."""
+        stage = next((s for s in self.run.document.stages if s.name == state.job.stage), None)
+        cfg = stage.effective_checkpoint if stage is not None else None
+        keep_last = cfg.keep_last if cfg is not None else 2
+        if len(state.checkpoints) <= keep_last:
+            return
+        to_prune = state.checkpoints[:-keep_last]
+        state.checkpoints = state.checkpoints[-keep_last:]
+        pinned: set[str] = set()
+        for other in self.run.jobs.values():
+            for ck in other.checkpoints:
+                pinned |= self._blob_hashes(ck["blob"])
+            if other.checkpoint is not None:
+                pinned |= self._blob_hashes(other.checkpoint["blob"])
+            if other.result:
+                if raw_rec := other.result.get("record"):
+                    pinned |= self._blob_hashes(raw_rec)
+                for raw_out in (other.result.get("outputs") or {}).values():
+                    pinned |= self._blob_hashes(raw_out)
+        for ck in to_prune:
+            for sha in self._blob_hashes(ck["blob"]) - pinned:
+                with contextlib.suppress(OSError):
+                    self._tools.blobs.delete_blob(sha)
 
     def _check_non_finite_limit(self, state: JobState, attempt: int) -> None:
         """Abort a diverging job early when its stage sets `max_non_finite`."""
@@ -1169,10 +1242,13 @@ class RunKeeper:
     def _failed(self, state: JobState, session: NodeSession, event: AgentEvent) -> None:
         data = event.data
         raw_kind = str(data.get("kind", FailureKind.USER_ERROR.value))
-        try:
-            kind = FailureKind(raw_kind)
-        except ValueError:
-            kind = FailureKind.USER_ERROR
+        if raw_kind == "disk_full":
+            kind = FailureKind.NODE_FAULT
+        else:
+            try:
+                kind = FailureKind(raw_kind)
+            except ValueError:
+                kind = FailureKind.USER_ERROR
         if state.status is not JobStatus.RUNNING:
             return
         self._attempt_failed(

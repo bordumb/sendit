@@ -158,3 +158,133 @@ def _repeat(found: list[Reading], min_effect: float) -> CheckResult:
         return CheckResult(name, False, "the repeated job did not give a score")
     text = f"the scores differ by {noise[0]:.4g}. The smallest effect that matters is "
     return CheckResult(name, noise[0] < min_effect, f"{text}{min_effect:g}")
+
+
+def checkpoint_stage(document: StudyDocument) -> str | None:
+    """Return the first stage that configures checkpointing, if any."""
+    for stage in document.stages:
+        if stage.effective_checkpoint is not None:
+            return stage.name
+    return None
+
+
+def checkpoint_check_jobs(
+    document: StudyDocument, facts: Facts, *, stop_at: int | None = None
+) -> list[Job]:
+    """Build a pair of practice jobs: one uninterrupted and one forced-stop-and-resume."""
+    target_stage = checkpoint_stage(document)
+    if target_stage is None:
+        raise ValueError(
+            "checkpoint check needs a stage with [stages.checkpoint] or checkpoint_every"
+        )
+    practice_params = {**document.params, **document.practice.params}
+    seeds = (document.practice.seeds or document.matrix.seeds)[:1]
+    arms = (document.arms[0],) if document.arms else ()
+    small = document.model_copy(
+        update={
+            "arms": arms,
+            "claims": (),
+            "params": practice_params,
+        }
+    )
+    base_jobs = Compiler(small, facts).jobs(Selection(mode=Mode.PRACTICE, seeds=seeds))
+    chosen = next((job for job in base_jobs if job.stage == target_stage), None)
+    if chosen is None:
+        raise ValueError(f"could not build a practice job for stage {target_stage!r}")
+    # Include upstream parents if any, plus one uninterrupted copy and one interrupted copy.
+    needed_ids: set[str] = {chosen.id}
+    by_id = {job.id: job for job in base_jobs}
+    queue = [chosen]
+    while queue:
+        cur = queue.pop()
+        for parent in cur.parents:
+            if parent.job_id not in needed_ids and parent.job_id in by_id:
+                needed_ids.add(parent.job_id)
+                queue.append(by_id[parent.job_id])
+    upstream = [job for job in base_jobs if job.id in needed_ids and job.id != chosen.id]
+    uninterrupted = _clone_job(chosen, suffix="-uninterrupted", kind=JobKind.EXPERIMENT)
+    split_step = stop_at
+    if split_step is None:
+        stage_spec = next(s for s in document.stages if s.name == target_stage)
+        cfg = stage_spec.effective_checkpoint
+        if cfg is not None and cfg.every_steps is not None:
+            split_step = cfg.every_steps
+        else:
+            raw_steps = practice_params.get("steps")
+            split_step = max(1, int(raw_steps) // 2) if isinstance(raw_steps, int) and raw_steps >= 2 else 1
+    interrupted = _clone_job(
+        chosen,
+        suffix="-resumed",
+        kind=JobKind.CHECK,
+        extra_params={"__checkpoint_stop_at": split_step},
+    )
+    return [*upstream, uninterrupted, interrupted]
+
+
+def _clone_job(
+    job: Job,
+    *,
+    suffix: str,
+    kind: JobKind,
+    extra_params: dict[str, Any] | None = None,
+) -> Job:
+    fields = {name: getattr(job, name) for name in type(job).model_fields if name != "id"}
+    params = dict(job.params)
+    if extra_params:
+        params.update(extra_params)
+    fields.update(key=f"{job.key[:90]}{suffix}", kind=kind, params=params)
+    return Job.create(**fields)
+
+
+def judge_checkpoint_check(
+    status: dict[str, Any], *, tolerance: float | None = None
+) -> CheckResult:
+    """Compare the uninterrupted job against the killed-and-resumed job."""
+    name = "checkpoint resume parity"
+    jobs = status.get("job_list", ())
+    plain = next((j for j in jobs if str(j.get("key", "")).endswith("-uninterrupted")), None)
+    resumed = next((j for j in jobs if str(j.get("key", "")).endswith("-resumed")), None)
+    if plain is None or resumed is None:
+        return CheckResult(name, False, "checkpoint check jobs did not run")
+    if plain["status"] != "done" or resumed["status"] != "done":
+        return CheckResult(
+            name,
+            False,
+            f"uninterrupted={plain['status']}, resumed={resumed['status']}",
+        )
+    resumed_from = resumed.get("resumed_from")
+    if not resumed_from or int(resumed_from) <= 0:
+        return CheckResult(
+            name,
+            False,
+            "the interrupted job never resumed from a saved checkpoint (check ctx['checkpoint'] / ctx['save_checkpoint'])",
+        )
+    used_gpu = any(m.get("gpus") for m in status.get("machines", ()))
+    tol = tolerance if tolerance is not None else (1e-5 if used_gpu else 1e-12)
+    a = plain.get("values") or {}
+    b = resumed.get("values") or {}
+    keys = sorted(set(a) | set(b))
+    diffs: list[str] = []
+    worst = 0.0
+    for key in keys:
+        va, vb = a.get(key), b.get(key)
+        if not isinstance(va, int | float) or not isinstance(vb, int | float):
+            if va != vb:
+                diffs.append(f"{key} differed ({va!r} vs {vb!r})")
+            continue
+        gap = abs(float(va) - float(vb))
+        worst = max(worst, gap)
+        if gap > tol:
+            diffs.append(f"{key} differed by {gap:.3g} after resume")
+    if diffs:
+        summary = "; ".join(diffs[:3])
+        return CheckResult(
+            name,
+            False,
+            f"{summary} — check RNG or optimizer state serialization (tol {tol:g})",
+        )
+    return CheckResult(
+        name,
+        True,
+        f"resumed from step {resumed_from}; max diff {worst:.3g} <= {tol:g} across {len(keys)} metrics",
+    )
