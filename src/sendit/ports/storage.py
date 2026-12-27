@@ -1,81 +1,66 @@
-"""Outbound port for coordinator-owned, write-once artifact and sidecar persistence."""
+"""Storing large files by hash and small records by name."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Protocol
 
-from ..domain import Artifact, CommittedResult, ExecutionPlan, Job
-
-__all__ = ["ArtifactStorePort", "ArtifactStoreSessionPort"]
+from ..domain.jobs import BlobRef
 
 
-class ArtifactStoreSessionPort(Protocol):
-    """Locked, plan-bound session for restoring and committing immutable job results."""
+class BlobStorePort(Protocol):
+    """Write-once storage. Every file is named by its SHA-256."""
 
     @property
-    def root(self) -> Path:
-        """Return filesystem root directory of this execution store."""
+    def local_root(self) -> Path | None:
+        """Folder that local workers may read and write directly, if there is one."""
         ...
 
-    def restore(self, job: Job) -> CommittedResult | None:
-        """Restore a previously committed result if its checksum and parent lineage match.
-
-        Args:
-            job: Job to look up in the write-once store.
-
-        Returns:
-            Verified `CommittedResult` if already committed, else `None`.
-        """
+    def has(self, sha256: str) -> bool:
+        """Whether a blob is stored."""
         ...
 
-    def commit(
-        self,
-        job: Job,
-        artifact: Artifact,
-        *,
-        sidecar_sources: Mapping[str, Path] | None = None,
-    ) -> CommittedResult:
-        """Atomically persist `artifact` and any declared sidecar bundles once.
-
-        Args:
-            job: Completed job specification.
-            artifact: Validated primary output artifact.
-            sidecar_sources: Mapping from sidecar name to staged local path.
-
-        Returns:
-            Durable `CommittedResult` including sidecar SHA-256 receipts.
-        """
+    def put_file(self, path: Path, *, expected: str | None = None) -> BlobRef:
+        """Store a file, checking its hash when `expected` is given."""
         ...
 
-    def sidecar_destination(self, job_key: str, sidecar_name: str) -> Path:
-        """Return durable local path where a committed sidecar bundle resides.
-
-        Args:
-            job_key: Producer job key.
-            sidecar_name: Declared sidecar output name.
-
-        Returns:
-            Filesystem path of the committed sidecar directory or file.
-        """
+    def put_bytes(self, data: bytes) -> BlobRef:
+        """Store bytes."""
         ...
 
+    def read(self, sha256: str) -> bytes:
+        """Return a blob's bytes after checking its hash."""
+        ...
 
-class ArtifactStorePort(Protocol):
-    """Port opening an exclusive, plan-verified artifact store session."""
+    def fetch(self, sha256: str, destination: Path) -> None:
+        """Copy a blob to `destination` after checking its hash."""
+        ...
 
-    def open_session(
-        self, directory: Path, plan: ExecutionPlan
-    ) -> AbstractContextManager[ArtifactStoreSessionPort]:
-        """Acquire exclusive lock on `directory`, bind `plan`, and yield a store session.
+    def verify(self, sha256: str) -> bool:
+        """Whether the stored bytes still match their name."""
+        ...
 
-        Args:
-            directory: Store directory for `plan.json`, commits, and sidecar bundles.
-            plan: Validated `ExecutionPlan` whose digest anchors all commits.
+    def upload_link(self, sha256: str, size: int) -> str | None:
+        """Return a short-lived link a worker may upload to, if supported."""
+        ...
 
-        Returns:
-            Context manager yielding an `ArtifactStoreSessionPort`.
-        """
+    def download_link(self, sha256: str) -> str | None:
+        """Return a short-lived link a worker may download from, if supported."""
+        ...
+
+    def put_record(self, name: str, data: bytes, *, only_if_absent: bool = False) -> bool:
+        """Store a small named record. Returns False if it existed and was kept."""
+        ...
+
+    def get_record(self, name: str) -> bytes | None:
+        """Return a named record."""
+        ...
+
+    def list_records(self, prefix: str) -> Iterator[str]:
+        """List record names under a prefix."""
+        ...
+
+    def delete_blob(self, sha256: str) -> None:
+        """Remove a blob. Records that mention it stay."""
         ...
