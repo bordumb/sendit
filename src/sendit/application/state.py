@@ -88,6 +88,9 @@ class NodeInfo:
     gpus: int = 0
     no_stock: bool = False
     local: bool = False
+    boot_seconds: float | None = None
+    prepare_seconds: float | None = None
+    ready_at: float | None = None
 
     @property
     def usable(self) -> bool:
@@ -260,13 +263,16 @@ def _node_requested(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
         run.lease_ends = data["lease_ends"]
 
 
-def _node_ready(run: RunState, _: Entry, data: dict[str, Any]) -> None:
+def _node_ready(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     node = run.nodes[data["name"]]
     node.status = NodeStatus.READY
     node.shape = NodeShape.model_validate(data["shape"])
     node.hourly_usd = data["hourly_usd"]
     node.reference = data["reference"]
     node.hardware = data["hardware"]
+    node.boot_seconds = data.get("boot_seconds")
+    node.prepare_seconds = data.get("prepare_seconds")
+    node.ready_at = data.get("ready_at", entry.time)
     run.preflight_passed += 1
 
 

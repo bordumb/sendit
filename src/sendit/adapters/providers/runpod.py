@@ -191,7 +191,7 @@ class RunpodProvider:
         gpu |= {key: value for key, value in extra.items() if value is not None}
         body: dict[str, Any] = {
             "name": name,
-            "image": request.environment.image or IMAGE,
+            "image": request.environment.baked_image or request.environment.image or IMAGE,
             "gpu": gpu,
             "disk": target.node.disk_gb,
             "ports": ["22/tcp"],
@@ -203,8 +203,19 @@ class RunpodProvider:
             "stopAt": stop.isoformat(timespec="seconds"),
             "restarts": {"policy": "NEVER", "terminateOnExit": True},
         }
-        if options.data_centers:
-            body["dataCenterIds"] = list(options.data_centers)
+        if target.cache is not None and target.cache.volume_id:
+            body["mounts"] = [
+                {
+                    "type": "NETWORK_VOLUME",
+                    "volumeId": target.cache.volume_id,
+                    "mountPath": target.cache.mount_path,
+                }
+            ]
+        data_centers = list(options.data_centers)
+        if not data_centers and target.cache is not None and target.cache.data_center:
+            data_centers = [target.cache.data_center]
+        if data_centers:
+            body["dataCenterIds"] = data_centers
         if options.private_network:
             body["globalNetworking"] = True
         for index, cloud in enumerate(options.cloud):

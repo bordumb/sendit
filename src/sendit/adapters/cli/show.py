@@ -102,6 +102,8 @@ def run_status(run: dict[str, Any]) -> None:
         say(f"Reason: {run['reason']}")
     if run["scores_hidden"]:
         say("Scores stay hidden until every job is done. Use --peek to look early")
+    if startup := _startup_line(run):
+        say(f"Startup   {startup}", "dim")
     say()
     table(
         ("Job", "Status", "Try", "Time", "Where", "Detail"),
@@ -127,6 +129,25 @@ def run_status(run: dict[str, Any]) -> None:
                 for n in live
             ],
         )
+
+
+def _startup_line(run: dict[str, Any]) -> str:
+    measured = [
+        m
+        for m in run.get("machines", ())
+        if not m.get("local")
+        and (m.get("boot_seconds") is not None or m.get("prepare_seconds") is not None)
+    ]
+    if not measured:
+        return ""
+    boot = max((float(m.get("boot_seconds") or 0.0) for m in measured), default=0.0)
+    prep = max((float(m.get("prepare_seconds") or 0.0) for m in measured), default=0.0)
+    total = boot + prep
+    if total < 1.0:
+        return ""
+    rate = sum(float(m.get("hourly_usd") or 0.0) for m in measured)
+    cost = f", ${rate * total / 3600:.2f}" if rate > 0 else ""
+    return f"boot {boot:.0f}s · install {prep:.0f}s ({total:.0f}s before first job{cost})"
 
 
 def _gpus(node: dict[str, Any]) -> str:

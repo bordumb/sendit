@@ -69,6 +69,14 @@ pub struct EnvironmentSetup {
     pub archive: BlobSource,
     pub command: Vec<String>,
     pub python: String,
+    #[serde(default)]
+    pub lock_sha256: Option<String>,
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    #[serde(default)]
+    pub uv_cache: bool,
+    #[serde(default)]
+    pub baked_venv: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -139,6 +147,10 @@ pub struct JobOrder {
     pub compile_group: Option<String>,
     #[serde(default)]
     pub compile_wait: u64,
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    #[serde(default)]
+    pub compiler_cache: bool,
 }
 
 fn no_launcher() -> String {

@@ -168,7 +168,10 @@ def _node(node: NodeInfo) -> dict[str, Any]:
         "local": node.local,
         "hourly_usd": node.hourly_usd,
         "requested_at": node.requested_at,
+        "ready_at": node.ready_at,
         "released_at": node.released_at,
+        "boot_seconds": node.boot_seconds,
+        "prepare_seconds": node.prepare_seconds,
         "reason": node.reason,
         "no_stock": node.no_stock,
     }

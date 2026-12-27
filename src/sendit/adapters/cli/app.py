@@ -319,6 +319,9 @@ def plan(
     confirm: Annotated[bool, typer.Option(help="Plan the frozen confirm run")] = False,
     seeds: Seeds = None,
     arm: Arms = None,
+    no_cache: Annotated[
+        bool, typer.Option("--no-cache", help="Ignore target [cache] volume/datacenter constraints")
+    ] = False,
     json_: Json = False,
 ) -> None:
     """Show jobs, reuse, time, cost and protections. Spends nothing."""
@@ -326,6 +329,8 @@ def plan(
     with Client(study.parent) as client:
         loaded = Study.load(study)
         chosen = client.target(target)
+        if no_cache and chosen.cache is not None:
+            chosen = chosen.model_copy(update={"cache": None})
         if mode is Mode.CONFIRM:
             report = client.plan_confirm(loaded, chosen)
         else:
@@ -355,6 +360,9 @@ def run_command(
         str | None, typer.Option(help="Repeating a request with the same ID starts nothing new")
     ] = None,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before spending")] = False,
+    no_cache: Annotated[
+        bool, typer.Option("--no-cache", help="Ignore target [cache] volume/datacenter constraints")
+    ] = False,
     json_: Json = False,
 ) -> int:
     """Start a study, or continue it where it stopped."""
@@ -363,6 +371,8 @@ def run_command(
         need_coordinator(client)
         loaded = Study.load(study)
         chosen = client.target(target)
+        if no_cache and chosen.cache is not None:
+            chosen = chosen.model_copy(update={"cache": None})
         options: dict[str, Any] = {"max_usd": max_usd, "request_id": request_id}
         if tune:
             if mode is not Mode.EXPLORE:
@@ -801,9 +811,91 @@ def need_coordinator(client: Client) -> None:
         manager.up()
 
 
+image_app = typer.Typer(
+    no_args_is_help=True,
+    help="Pre-bake and inspect content-addressed environment images.",
+)
+
+
+@image_app.command("bake")
+def image_bake(
+    study: StudyFile = Path("study.toml"),
+    registry: Annotated[
+        str, typer.Option("--registry", help="Container registry repository (e.g. ghcr.io/user/sendit-envs)")
+    ] = "",
+    platform: Annotated[str, typer.Option(help="Target container platform")] = "linux/amd64",
+    builder: Annotated[str, typer.Option(help="docker or remote")] = "docker",
+    push: Annotated[bool, typer.Option("--push/--no-push", help="Push image to registry")] = True,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print Dockerfile and env_hash without building")
+    ] = False,
+    json_: Json = False,
+) -> None:
+    """Build or reuse a deterministic pre-baked container image for a study's lockfile."""
+    from ..config import load_settings
+    from ..home import Home
+    from ..images import bake_image
+
+    if not registry.strip():
+        raise ConfigError("pass --registry (e.g. --registry ghcr.io/myuser/sendit-envs)")
+    loaded = Study.load(study)
+    settings = load_settings(study.parent)
+    home = Home.default(settings.project)
+    result = bake_image(
+        loaded.root,
+        loaded.document,
+        registry.strip(),
+        home_root=home.root,
+        builder=builder,
+        platform=platform,
+        push=push,
+        dry_run=dry_run,
+    )
+    if json_:
+        show.data(result)
+        return
+    for note in result.get("warnings", ()):
+        show.warn(note)
+    status = "reused from registry" if result.get("cached") else ("dry-run" if dry_run else "baked")
+    show.labelled(
+        [
+            ("Status", status),
+            ("Env hash", result["env_hash"]),
+            ("Baked image", result["baked_image"]),
+        ]
+    )
+    if dry_run and result.get("dockerfile"):
+        show.say()
+        show.say(result["dockerfile"].rstrip())
+
+
+@image_app.command("list")
+def image_list(json_: Json = False) -> None:
+    """List pre-baked environment images recorded for this workspace."""
+    from ..config import load_settings
+    from ..home import Home
+    from ..images import load_baked_images
+
+    settings = load_settings(Path.cwd())
+    home = Home.default(settings.project)
+    items = load_baked_images(home.root)
+    if json_:
+        show.data(items)
+        return
+    if not items:
+        show.say("No baked images recorded yet. Run: sendit image bake --registry ...")
+        return
+    rows = [
+        (item.get("env_hash", ""), item.get("study", ""), item.get("baked_image", ""))
+        for item in items
+    ]
+    show.table(("Env Hash", "Study", "Baked Image"), rows)
+
+
 rigor.register(app)
 app.command("export")(connect.export)
 app.command("mcp")(connect.mcp)
+app.add_typer(image_app, name="image", help="Pre-bake and inspect environment container images.")
 app.add_typer(
     coordinator.group,
     name="coordinator",

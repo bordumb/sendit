@@ -332,9 +332,26 @@ class Client:
             exact = find_digest(image)
             fix = f'Use image = "{exact}"' if exact else "Name it by digest: image@sha256:…"
             problems.append(f"the image tag {image} can change under you. {fix}")
+        baked = submission.document.environment.baked_image
+        if baked and not pinned(baked) and submission.mode is not Mode.PRACTICE:
+            exact = find_digest(baked)
+            fix = f'Use baked_image = "{exact}"' if exact else "Name it by digest: baked_image@sha256:…"
+            problems.append(
+                f"baked_image {baked!r} must be pinned by @sha256 digest in {submission.mode.value} mode. {fix}"
+            )
         if report.offers["problem"]:
             warnings.append(f"could not look up prices: {report.offers['problem']}")
         stock = [offer["stock"] for offer in report.offers["offers"]]
+        if target.cache is not None and (target.cache.volume_id or target.cache.data_center):
+            vol = target.cache.volume_id or target.cache.name or "configured cache"
+            dc = target.cache.data_center or "its datacenter"
+            gpu = target.node.gpu or "GPU"
+            level = stock[0] if stock else "unknown"
+            if level in ("none", "low") or target.cache.data_center:
+                warnings.append(
+                    f"Cache volume {vol} restricts stock to {dc} ({gpu} stock: {level}). "
+                    "Run with --no-cache to use all datacenters"
+                )
         if stock and all(level == "none" for level in stock):
             wait = format_duration(target.wait_for_stock)
             warnings.append(f"nothing is in stock right now. The run would wait up to {wait}")

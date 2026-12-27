@@ -20,6 +20,7 @@ class EnvironmentBuild(DomainModel):
     archive: BlobRef
     command: tuple[str, ...]
     python: str
+    lock_sha256: Sha256 | None = None
 
 
 class Submission(DomainModel):

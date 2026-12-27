@@ -77,6 +77,10 @@ class EnvironmentSetup(DomainModel):
     archive: BlobSource
     command: tuple[str, ...]
     python: str
+    lock_sha256: Sha256 | None = None
+    cache_dir: str | None = None
+    uv_cache: bool = False
+    baked_venv: str | None = None
 
 
 class JobOrder(DomainModel):
@@ -121,6 +125,8 @@ class JobOrder(DomainModel):
     share_compiled: bool = False
     compile_group: Sha256 | None = None
     compile_wait: int = 0
+    cache_dir: str | None = None
+    compiler_cache: bool = False
 
 
 class Preparation(DomainModel):

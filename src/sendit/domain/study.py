@@ -66,6 +66,7 @@ class Environment(DomainModel):
     python: str = "3.12"
     lock: RelativePath | None = None
     image: str | None = None
+    baked_image: str | None = None
     env: dict[EnvVarName, str] = Field(default_factory=dict)
 
 

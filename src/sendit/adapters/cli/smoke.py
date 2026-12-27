@@ -213,12 +213,37 @@ def advice(
             f"Cheaper in-stock GPUs that fit {max_needed_vram:g} GB VRAM{vs}: {picks}. "
             "Edit your target file to switch"
         )
+    measured_startup = [
+        n
+        for n in status.get("machines", ())
+        if not n.get("local")
+        and (n.get("boot_seconds") is not None or n.get("prepare_seconds") is not None)
+    ]
+    startup_summary: dict[str, float] | None = None
+    if measured_startup:
+        boot_s = max(float(n.get("boot_seconds") or 0.0) for n in measured_startup)
+        prep_s = max(float(n.get("prepare_seconds") or 0.0) for n in measured_startup)
+        total_s = boot_s + prep_s
+        startup_summary = {"boot_seconds": round(boot_s, 2), "prepare_seconds": round(prep_s, 2)}
+        if total_s >= 1.0:
+            rate = sum(float(n.get("hourly_usd") or 0.0) for n in measured_startup)
+            cost_note = f", ${rate * total_s / 3600:.2f}" if rate > 0 else ""
+            lines.append(
+                f"Startup: boot {boot_s:.0f}s · install {prep_s:.0f}s "
+                f"({total_s:.0f}s before first job{cost_note})"
+            )
+            if prep_s >= 30.0 and rate > 0:
+                lines.append(
+                    f"Tip: install took {prep_s:.0f}s on every pod — run 'sendit image bake' "
+                    "or attach a [cache] volume to save ~1m/pod"
+                )
     if any(found["peak_gpu_gb"] > 0 for found in stages.values()):
         lines.append("Practice/smoke settings may use less memory than real ones. Leave some room")
     return {
         "run": status["run"],
         "outcome": status["outcome"],
         "stages": stages,
+        "startup": startup_summary,
         "gpu_alternatives": list(alternatives),
         "advice": lines,
     }

@@ -201,6 +201,7 @@ class RunKeeper:
         self._releasing: dict[str, float] = {}
         self._release_done: dict[str, float] = {}
         self._resent: set[str] = set()
+        self._connected_at: dict[str, float] = {}
         self._sold_out: dict[int, tuple[float, float]] = {}
         self._dry_since: float | None = None
         self._last_refusal = ""
@@ -475,6 +476,7 @@ class RunKeeper:
                 self._retire(EntryType.NODE_REJECTED, node.name, "it took too long to start")
 
     def _welcome(self, node: NodeInfo, session: NodeSession, hello: AgentHello) -> None:
+        self._connected_at.setdefault(node.name, self._tools.clock())
         if not node.local and self.run.target.lease is not None and self.run.lease_ends is not None:
             session.do("renew", {"seconds": self.run.lease_ends - self._tools.clock()})
         names = self.run.document.secrets.names
@@ -499,7 +501,7 @@ class RunKeeper:
         preflight = self.run.document.preflight
         code = next(iter(self.run.submission.code), None)
         source = self._orders.code(self.run, code) if code else None
-        setup = self._orders.setup(self.run)
+        setup = self._orders.setup(self.run, local=node.local)
         saved = (
             self._programs.latest(self._program_key(hello))
             if hello.hardware.gpus and not node.local
@@ -587,6 +589,10 @@ class RunKeeper:
             hardware["address"] = report.address
             ceiling = 0.0 if node.local else (lease.hourly(node.gpus) if lease else 0.0)
             hourly = 0.0 if node.local else (ceiling if report.hourly_usd is None else report.hourly_usd)
+            now = self._tools.clock()
+            connected = self._connected_at.get(name, node.requested_at)
+            boot_s = round(max(0.0, connected - node.requested_at), 2)
+            prep_s = round(max(0.0, now - connected), 2)
             self.record(
                 EntryType.NODE_READY,
                 {
@@ -595,6 +601,9 @@ class RunKeeper:
                     "hourly_usd": hourly,
                     "reference": report.reference,
                     "hardware": hardware,
+                    "boot_seconds": boot_s,
+                    "prepare_seconds": prep_s,
+                    "ready_at": now,
                 },
             )
             return

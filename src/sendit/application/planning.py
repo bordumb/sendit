@@ -12,7 +12,7 @@ from ..domain.primitives import canonical_digest
 from ..domain.study import Mode, StudyDocument
 from ..domain.target import Target
 from ..ports.storage import BlobStorePort
-from .bundling import SourceFile, build_archive, collect_sources, source_digest
+from .bundling import SourceFile, build_archive, collect_sources, file_sha256, source_digest
 from .compiler import (
     SCORE_STAGE,
     Compiler,
@@ -72,6 +72,7 @@ def lock_build(lock: Path, version: str, blobs: BlobStorePort) -> EnvironmentBui
         archive=archive,
         command=command,
         python=".venv/bin/python",
+        lock_sha256=file_sha256(lock),
     )
 
 

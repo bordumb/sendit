@@ -344,7 +344,15 @@ fn command_for(agent: &Agent, order: &JobOrder, work: &Work, shim: &Path) -> Com
     }
     if !order.gpus.is_empty() {
         // Sealed data can end up inside a compiled program, so such jobs keep their own.
-        let folder = if order.share_compiled {
+        let shared_cache = order
+            .cache_dir
+            .as_ref()
+            .filter(|_| order.compiler_cache && order.share_compiled)
+            .map(|dir| PathBuf::from(dir).join("compilers"))
+            .filter(|dir| fs::create_dir_all(dir).is_ok());
+        let folder = if let Some(dir) = shared_cache {
+            dir
+        } else if order.share_compiled {
             agent.compiled.folder.clone()
         } else {
             work.folder.join("compiled")
@@ -968,32 +976,109 @@ impl Agent {
         fallback: &[String],
     ) -> Result<Vec<String>, Problem> {
         let Some(setup) = setup else { return Ok(fallback.to_vec()) };
-        let folder = self.dir.join("env").join(&setup.key);
         let _one_at_a_time = self.setting_up.lock().unwrap();
-        let ready = folder.join(".ready");
+        // Layer B: verify pre-baked venv `.sendit-env.json` against exact lockfile SHA-256.
+        if let (Some(baked), Some(expected_lock)) = (&setup.baked_venv, &setup.lock_sha256) {
+            let baked_path = Path::new(baked);
+            let meta_path = baked_path.join(".sendit-env.json");
+            let py_path = baked_path.join("bin/python");
+            if py_path.is_file()
+                && let Ok(raw) = fs::read_to_string(&meta_path)
+                && let Ok(meta) = serde_json::from_str::<Value>(&raw)
+                && meta["lock_sha256"].as_str() == Some(expected_lock.as_str())
+            {
+                return Ok(vec![py_path.to_string_lossy().into_owned()]);
+            }
+            eprintln!(
+                "baked_image is stale or missing for current lockfile; falling back to runtime install — run 'sendit image bake' to update"
+            );
+        }
+        // Layer A: optional shared cache volume (UV_CACHE_DIR + atomic `.complete` venv).
+        let cache_root = setup
+            .cache_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|root| fs::create_dir_all(root.join("venvs")).is_ok());
+        if let Some(root) = &cache_root {
+            prune_stale_tmp_dirs(&root.join("venvs"), Duration::from_secs(1800));
+            let shared_env = root.join("venvs").join(&setup.key);
+            let complete = shared_env.join(".complete");
+            if complete.is_file()
+                && let Ok(marker) = fs::read_to_string(&complete)
+                && setup
+                    .lock_sha256
+                    .as_ref()
+                    .is_none_or(|want| marker.trim() == want.as_str())
+                && shared_env.join(&setup.python).is_file()
+            {
+                return Ok(vec![shared_env.join(&setup.python).to_string_lossy().into_owned()]);
+            }
+        }
+        let target_folder = cache_root
+            .as_ref()
+            .map(|root| root.join("venvs").join(&setup.key))
+            .unwrap_or_else(|| self.dir.join("env").join(&setup.key));
+        let ready = if cache_root.is_some() {
+            target_folder.join(".complete")
+        } else {
+            target_folder.join(".ready")
+        };
         if !ready.exists() {
-            let _ = fs::remove_dir_all(&folder);
             let local = machine_problem("could not build the environment");
-            fs::create_dir_all(&folder).map_err(&local)?;
+            let staging = if cache_root.is_some() {
+                target_folder
+                    .parent()
+                    .unwrap_or(&self.dir)
+                    .join(format!("{}.tmp.{}", setup.key, std::process::id()))
+            } else {
+                target_folder.clone()
+            };
+            let _ = fs::remove_dir_all(&staging);
+            fs::create_dir_all(&staging).map_err(&local)?;
             let source = self
                 .unpack(&setup.archive)
                 .map_err(|error| Problem::new("transfer", error.to_string()))?;
             for entry in fs::read_dir(source).map_err(&local)?.flatten() {
-                fs::copy(entry.path(), folder.join(entry.file_name())).map_err(&local)?;
+                fs::copy(entry.path(), staging.join(entry.file_name())).map_err(&local)?;
             }
             let mut command = Command::new(&setup.command[0]);
-            command.args(&setup.command[1..]).current_dir(&folder);
+            command.args(&setup.command[1..]).current_dir(&staging);
+            if let Some(root) = &cache_root
+                && setup.uv_cache
+            {
+                let uv_dir = root.join("uv");
+                if fs::create_dir_all(&uv_dir).is_ok() {
+                    command.env("UV_CACHE_DIR", &uv_dir);
+                }
+            }
             let (ok, text) = run_command(command, 3600)?;
             if !ok {
+                if cache_root.is_some() {
+                    let _ = fs::remove_dir_all(&staging);
+                }
                 return Err(Problem {
                     kind: "preflight",
                     message: "the Python environment could not be built".into(),
                     traceback: tail(&text),
                 });
             }
-            fs::write(&ready, "").map_err(&local)?;
+            let marker_body = setup.lock_sha256.as_deref().unwrap_or("");
+            if cache_root.is_some() {
+                fs::write(staging.join(".complete"), marker_body).map_err(&local)?;
+                if fs::rename(&staging, &target_folder).is_err() {
+                    let _ = fs::remove_dir_all(&staging);
+                    if !target_folder.join(".complete").is_file() {
+                        return Err(Problem::new(
+                            "node_fault",
+                            "could not publish cached environment",
+                        ));
+                    }
+                }
+            } else {
+                fs::write(&ready, marker_body).map_err(&local)?;
+            }
         }
-        Ok(vec![folder.join(&setup.python).to_string_lossy().into_owned()])
+        Ok(vec![target_folder.join(&setup.python).to_string_lossy().into_owned()])
     }
 
     /// Run the self-test that a machine must pass before it gets work.
@@ -1043,6 +1128,22 @@ fn tail(text: &str) -> String {
     let start = text.len().saturating_sub(8000);
     let start = (start..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
     text[start..].to_owned()
+}
+
+/// Lazily prune stale `.tmp.*` staging directories left by crashed pods.
+fn prune_stale_tmp_dirs(parent: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().contains(".tmp.") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if modified.elapsed().is_ok_and(|age| age >= max_age) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// A short, stable name for a folder, used for socket paths, which must be short.

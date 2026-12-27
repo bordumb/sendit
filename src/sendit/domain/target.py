@@ -83,6 +83,18 @@ class Lease(DomainModel):
         return (self.max_hourly_usd_per_gpu or 0.0) * gpus
 
 
+class CacheConfig(DomainModel):
+    """Persistent package and compiler cache attached to machines (Layer A)."""
+
+    volume_id: str | None = None
+    name: str | None = None
+    data_center: str | None = None
+    mount_path: str = "/sendit-cache"
+    uv_cache: bool = True
+    compiler_cache: bool = True
+    max_gb: PositiveFloat = 40.0
+
+
 class Target(DomainModel):
     """Where to run. Changing this file moves a study without changing its results."""
 
@@ -98,6 +110,7 @@ class Target(DomainModel):
     max_replacements: int | None = Field(default=None, ge=0)
     node: NodeSpec = NodeSpec()
     lease: Lease | None = None
+    cache: CacheConfig | None = None
     isolation: Literal["declared", "enforced"] = "declared"
     cpu_stages: Literal["auto", "local", "remote"] = "auto"
     options: dict[str, Any] = Field(default_factory=dict)

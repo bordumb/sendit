@@ -1,6 +1,6 @@
 # 0004 · Fast environments & safe caching
 
-- **Status:** Draft (2026-12-27). Proposed design; not yet built.
+- **Status:** Built (2026-12-27). Implemented and verified with startup telemetry, Layer A `[cache]`, Layer B `sendit image bake`, and unit/drill tests.
 - **Scope:** Cutting cloud GPU pod startup from 1–4 minutes down to ~15–30 seconds without weakening reproducibility or polluting experiments.
 - **Builds on:** [0001](0001_initial_spec.md) (locked environments & provider adapters) and [0002](0002_scientific_rigor.md) (pinned digests & immutable provenance).
 

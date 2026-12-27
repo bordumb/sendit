@@ -70,16 +70,26 @@ class OrderBuilder:
             names.append(item.sha256)
         return tuple(names)
 
-    def setup(self, run: RunState) -> EnvironmentSetup | None:
+    def setup(self, run: RunState, *, local: bool = False) -> EnvironmentSetup | None:
         """Describe how to build the environment, if the study has one."""
         build = run.submission.environment
         if build is None:
             return None
+        cache = None if local else run.target.cache
+        baked_venv = (
+            "/opt/sendit-venv"
+            if (not local and run.document.environment.baked_image)
+            else None
+        )
         return EnvironmentSetup(
             key=build.key,
             archive=self.source(build.archive),
             command=build.command,
             python=build.python,
+            lock_sha256=build.lock_sha256,
+            cache_dir=cache.mount_path if cache is not None else None,
+            uv_cache=bool(cache.uv_cache) if cache is not None else False,
+            baked_venv=baked_venv,
         )
 
     def code(self, run: RunState, digest: str) -> BlobSource | None:
@@ -98,7 +108,9 @@ class OrderBuilder:
     ) -> JobOrder:
         """Build the order for one rank of a job's current attempt."""
         job = state.job
-        shape = run.nodes[place.node].shape
+        node_info = run.nodes[place.node]
+        shape = node_info.shape
+        cache = None if node_info.local else run.target.cache
         per_gpu = shape.vram_gb if shape else None
         wanted = job.resources.vram_gb
         limit = wanted if place.shared else None
@@ -132,7 +144,7 @@ class OrderBuilder:
             mode=run.mode.value,
             code=self.code(run, job.software.code),
             python=python or run.submission.python,
-            setup=self.setup(run),
+            setup=self.setup(run, local=node_info.local),
             env=job.software.env,
             secret_names=run.document.secrets.names,
             inputs=self._inputs(run, job, study_wide=study_wide),
@@ -163,6 +175,8 @@ class OrderBuilder:
             # Waiting on two machines at once could leave two wide jobs waiting for each other.
             compile_group=group if job.resources.nodes == 1 else None,
             compile_wait=self._stage_value(run.document, job, "compile_wait", 300),
+            cache_dir=cache.mount_path if cache is not None else None,
+            compiler_cache=bool(cache.compiler_cache) if cache is not None else False,
         )
 
     def _compile_group(self, document: StudyDocument, job: Job) -> str | None:
