@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,127 @@ def record_baked_image(home_root: Path, entry: dict[str, Any]) -> None:
     write_atomic(home_root / "images.json", (json.dumps(items, indent=2) + "\n").encode())
 
 
+@dataclass(frozen=True)
+class _BakeSpec:
+    """Validated, content-addressed inputs for baking a pre-baked environment image."""
+
+    study_name: str
+    python: str
+    lock_path: Path
+    lock_sha256: str
+    base_image: str
+    env_hash: str
+    repo: str
+    tag: str
+    warnings: list[str]
+
+
+def _resolve_bake_spec(
+    study_root: Path,
+    document: StudyDocument,
+    registry: str,
+    *,
+    builder: str,
+    platform: str,
+    resolve: Callable[[str], str | None],
+) -> _BakeSpec:
+    """Validate study environment inputs and compute content-addressed bake metadata."""
+    env = document.environment
+    if not env.lock:
+        raise ValueError("`sendit image bake` requires [environment].lock in study.toml")
+    if not env.image:
+        raise ValueError("`sendit image bake` requires [environment].image in study.toml")
+    lock_path = study_root / env.lock
+    if not lock_path.is_file():
+        raise FileNotFoundError(f"lock file not found: {lock_path}")
+
+    base_image = env.image
+    if not pinned(base_image):
+        resolved = resolve(base_image)
+        if resolved:
+            base_image = resolved
+    lock_sha256 = file_sha256(lock_path)
+    env_hash = compute_env_hash(base_image, env.python, lock_sha256)
+    repo = registry.rstrip("/")
+    tag = f"{repo}:env-{env_hash}"
+    warnings: list[str] = []
+    host_arch = _platform.machine().lower()
+    if builder == "docker" and host_arch in ("arm64", "aarch64") and "amd64" in platform:
+        warnings.append(
+            "Apple Silicon building linux/amd64 via local Docker uses slow QEMU emulation; "
+            "consider --builder remote or a Layer A [cache] volume"
+        )
+    return _BakeSpec(
+        study_name=document.study.name,
+        python=env.python,
+        lock_path=lock_path,
+        lock_sha256=lock_sha256,
+        base_image=base_image,
+        env_hash=env_hash,
+        repo=repo,
+        tag=tag,
+        warnings=warnings,
+    )
+
+
+def _bake_result(
+    spec: _BakeSpec,
+    *,
+    baked_image: str,
+    cached: bool,
+    dry_run: bool = False,
+    dockerfile: str | None = None,
+) -> dict[str, Any]:
+    """Assemble the metadata dictionary returned by `bake_image`."""
+    result: dict[str, Any] = {
+        "env_hash": spec.env_hash,
+        "lock_sha256": spec.lock_sha256,
+        "base_image": spec.base_image,
+        "tag": spec.tag,
+        "baked_image": baked_image,
+        "cached": cached,
+        "study": spec.study_name,
+        "warnings": spec.warnings,
+    }
+    if dry_run:
+        result["dry_run"] = True
+        result["dockerfile"] = dockerfile
+    else:
+        result["baked_at"] = time.time()
+    return result
+
+
+def _run_docker_bake(
+    spec: _BakeSpec,
+    dockerfile: str,
+    *,
+    pyproject: Path | None,
+    platform: str,
+    push: bool,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]],
+    resolve: Callable[[str], str | None],
+) -> str:
+    """Build the baked image in a temporary buildx context and return its pinned reference."""
+    with tempfile.TemporaryDirectory(prefix="sendit-bake-") as tmp:
+        ctx_dir = Path(tmp)
+        (ctx_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+        shutil.copy2(spec.lock_path, ctx_dir / spec.lock_path.name)
+        if pyproject is not None:
+            shutil.copy2(pyproject, ctx_dir / "pyproject.toml")
+        cmd = ["docker", "buildx", "build", "--platform", platform, "-t", spec.tag]
+        cmd.append("--push" if push else "--load")
+        cmd.append(str(ctx_dir))
+        done = run_cmd(cmd, capture_output=True, text=True, check=False)
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or "").strip()[-1000:]
+            raise RuntimeError(f"image build failed (exit {done.returncode}): {detail}")
+        baked = resolve(spec.tag) if push else None
+        if not baked:
+            matched = _DIGEST_RE.search(f"{done.stdout}\n{done.stderr}")
+            baked = f"{spec.repo}@{matched.group(0)}" if matched else spec.tag
+        return baked
+
+
 def bake_image(
     study_root: Path,
     document: StudyDocument,
@@ -120,104 +242,45 @@ def bake_image(
     lookup: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Build (or reuse from registry) a deterministic pre-baked image for a study's lockfile."""
-    env = document.environment
-    if not env.lock:
-        raise ValueError("`sendit image bake` requires [environment].lock in study.toml")
-    if not env.image:
-        raise ValueError("`sendit image bake` requires [environment].image in study.toml")
-    lock_path = study_root / env.lock
-    if not lock_path.is_file():
-        raise FileNotFoundError(f"lock file not found: {lock_path}")
-
     resolve = find_digest if lookup is None else lookup
-    base_image = env.image
-    if not pinned(base_image):
-        resolved = resolve(base_image)
-        if resolved:
-            base_image = resolved
-    lock_sha256 = file_sha256(lock_path)
-    env_hash = compute_env_hash(base_image, env.python, lock_sha256)
-    repo = registry.rstrip("/")
-    tag = f"{repo}:env-{env_hash}"
-    warnings: list[str] = []
+    spec = _resolve_bake_spec(
+        study_root, document, registry, builder=builder, platform=platform, resolve=resolve
+    )
 
-    host_arch = _platform.machine().lower()
-    if builder == "docker" and host_arch in ("arm64", "aarch64") and "amd64" in platform:
-        warnings.append(
-            "Apple Silicon building linux/amd64 via local Docker uses slow QEMU emulation; "
-            "consider --builder remote or a Layer A [cache] volume"
-        )
-
-    existing = resolve(tag)
+    existing = resolve(spec.tag)
     if existing and pinned(existing):
-        result = {
-            "env_hash": env_hash,
-            "lock_sha256": lock_sha256,
-            "base_image": base_image,
-            "tag": tag,
-            "baked_image": existing,
-            "cached": True,
-            "study": document.study.name,
-            "baked_at": time.time(),
-            "warnings": warnings,
-        }
+        result = _bake_result(spec, baked_image=existing, cached=True)
         if home_root is not None and not dry_run:
             record_baked_image(home_root, result)
         return result
 
-    pyproject = lock_path.parent / "pyproject.toml"
-    has_pyproject = lock_path.name == "uv.lock" and pyproject.is_file()
+    pyproject_path = spec.lock_path.parent / "pyproject.toml"
+    pyproject = (
+        pyproject_path if spec.lock_path.name == "uv.lock" and pyproject_path.is_file() else None
+    )
     dockerfile = render_baked_dockerfile(
-        base_image,
-        env.python,
-        lock_path.name,
-        env_hash,
-        lock_sha256,
-        has_pyproject=has_pyproject,
+        spec.base_image,
+        spec.python,
+        spec.lock_path.name,
+        spec.env_hash,
+        spec.lock_sha256,
+        has_pyproject=pyproject is not None,
     )
     if dry_run:
-        return {
-            "env_hash": env_hash,
-            "lock_sha256": lock_sha256,
-            "base_image": base_image,
-            "tag": tag,
-            "baked_image": tag,
-            "cached": False,
-            "dry_run": True,
-            "dockerfile": dockerfile,
-            "study": document.study.name,
-            "warnings": warnings,
-        }
+        return _bake_result(
+            spec, baked_image=spec.tag, cached=False, dry_run=True, dockerfile=dockerfile
+        )
 
-    with tempfile.TemporaryDirectory(prefix="sendit-bake-") as tmp:
-        ctx_dir = Path(tmp)
-        (ctx_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
-        shutil.copy2(lock_path, ctx_dir / lock_path.name)
-        if has_pyproject:
-            shutil.copy2(pyproject, ctx_dir / "pyproject.toml")
-        cmd = ["docker", "buildx", "build", "--platform", platform, "-t", tag]
-        cmd.append("--push" if push else "--load")
-        cmd.append(str(ctx_dir))
-        done = run_cmd(cmd, capture_output=True, text=True, check=False)
-        if done.returncode != 0:
-            detail = (done.stderr or done.stdout or "").strip()[-1000:]
-            raise RuntimeError(f"image build failed (exit {done.returncode}): {detail}")
-        baked = resolve(tag) if push else None
-        if not baked:
-            matched = _DIGEST_RE.search(f"{done.stdout}\n{done.stderr}")
-            baked = f"{repo}@{matched.group(0)}" if matched else tag
-
-    result = {
-        "env_hash": env_hash,
-        "lock_sha256": lock_sha256,
-        "base_image": base_image,
-        "tag": tag,
-        "baked_image": baked,
-        "cached": False,
-        "study": document.study.name,
-        "baked_at": time.time(),
-        "warnings": warnings,
-    }
+    baked = _run_docker_bake(
+        spec,
+        dockerfile,
+        pyproject=pyproject,
+        platform=platform,
+        push=push,
+        run_cmd=run_cmd,
+        resolve=resolve,
+    )
+    result = _bake_result(spec, baked_image=baked, cached=False)
     if home_root is not None:
         record_baked_image(home_root, result)
     return result
@@ -250,3 +313,14 @@ def find_digest(image: str) -> str | None:
     except (OSError, KeyError, ValueError):
         return None
     return None
+
+
+__all__ = [
+    "bake_image",
+    "compute_env_hash",
+    "find_digest",
+    "load_baked_images",
+    "pinned",
+    "record_baked_image",
+    "render_baked_dockerfile",
+]
