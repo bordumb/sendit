@@ -31,7 +31,7 @@ Choose a target file with `--target targets/NAME.toml`:
 | Backend | Tested so far |
 |---|---|
 | `local` | On macOS |
-| `ssh`, `runpod`, `aws`, `slurm`, `kubernetes` | Against pretend services only. Start small and watch the bill |
+| `ssh`, `runpod`, `aws`, `fly`, `slurm`, `kubernetes` | Against pretend services only. Start small and watch the bill |
 
 `sendit plan` shows jobs, cost and protections, and spends nothing. `sendit doctor` checks your credentials.
 
