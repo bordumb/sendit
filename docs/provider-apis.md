@@ -26,9 +26,13 @@ Checked against official docs and source on 2026-12-27. Nothing here was run aga
 - App secrets: `POST /v1/apps/{app}/secrets`. The answer repeats the values, so never log it
 - Limited token: `POST /v1/apps/{app}/deploy_token` with `{"expiry": "24h"}`
 - Reach a machine with no public port through [`fly ssh console`](https://docs.fly.io/flyctl/cmd/fly_ssh_console) or [`fly proxy`](https://docs.fly.io/flyctl/cmd/fly_proxy)
+- `POST /apps` returns 201. A taken name is 422, and names are shared by all of Fly.io. `DELETE /apps/{app}?force=true` returns 202
+- Volume names: lowercase letters, digits and underscores, 30 characters at most
+- Updating a machine is a `POST` with its full config. A full region gives 422 `insufficient_capacity`. A repeated machine name gives 409
+- `fly ssh console -q -a APP --machine ID -C CMD` passes piped input and the exit code. The token goes in `FLY_ACCESS_TOKEN`
 - Preset sizes: [shared has 256 MB per vCPU, performance has 2 GB per vCPU](https://github.com/superfly/fly-go/blob/main/machine_types.go)
 
-## SkyPilot 0.15
+## SkyPilot 0.15 (on hold, see 0001 §9)
 
 - `launch`, `status`, `down` and `autostop` return request IDs. `get` waits for one. Source: [sdk.py](https://github.com/skypilot-org/skypilot/blob/v0.15.0/sky/client/sdk.py)
 - `api_server_access` defaults to true and puts SkyPilot credentials in the job. We turn it off
@@ -58,7 +62,7 @@ Checked against official docs and source on 2026-12-27. Nothing here was run aga
 
 ## Others
 
-- MLflow: [`runs/create`, `runs/log-batch`, `runs/update`](https://mlflow.org/docs/latest/api_reference/rest-api.html). A retry can duplicate points
+- MLflow: [`runs/create`, `runs/log-batch`, `runs/update`](https://mlflow.org/docs/latest/api_reference/rest-api.html). A retry can duplicate points. One `log-batch` takes at most 1,000 metrics, 100 params and 1 MB
 - RFC 3161 timestamps: `openssl ts` with [FreeTSA](https://freetsa.org/index_en.php). Its certificate changed on 2026-03-16
 
 ## Compiler caches

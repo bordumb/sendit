@@ -1,6 +1,6 @@
 # 0001 · `sendit`: launching AI experiments from one laptop to a GPU cluster
 
-- **Status:** Draft · Revision 2 (2026-12-27). Replaces the "Accepted" first revision
+- **Status:** Revision 3 (2026-12-27). Built, and tested on one computer against pretend cloud services. §15 lists what has not met a real one
 - **Scope:** Launching, running, resuming, recording and tearing down experiments
 - **Next spec:** [0002](0002_scientific_rigor.md) covers scientific rigor: frozen plans, sealed data, tuning budgets, statistics and audits. This spec records the facts 0002 needs (§12)
 - **Languages:** Python for the SDK, CLI and coordinator. Rust for the small program that runs on each machine
@@ -26,19 +26,18 @@ These are design targets. Each one needs a passing test before we claim it.
 | Tier | Shape | First supported by |
 |---|---|---|
 | Small | One machine, CPU or 1 GPU, up to 100 jobs | Local |
-| Medium | Up to 50 machines, several jobs per GPU, up to 2,000 jobs | SkyPilot, then native |
-| Large | One job across 8 machines × 8 GPUs, running for days | SkyPilot, then native |
+| Medium | Up to 50 machines, several jobs per GPU, up to 2,000 jobs | Runpod, AWS, Slurm, Kubernetes |
+| Large | One job across 8 machines × 8 GPUs, running for days | AWS, Slurm |
 
-### 1.2 Decision: SkyPilot now, our own stack after
+### 1.2 Decision: our own stack, Runpod first
 
-We want full control of the launch stack. Building every provider first would delay everything else, so:
+We want full control of the launch stack, so every provider adapter is ours:
 
-- We ship a **SkyPilot adapter** now, to reach AWS, Runpod, Slurm and Kubernetes quickly
-- SkyPilot is used **only to obtain and release machines**. Scheduling, retries, checkpoints, logs, budgets and records belong to `sendit` from day one
-- We replace it one provider at a time, using the measurable tests in §9
-- **Local and Fly.io are native from the start.** SkyPilot's documentation does not list Fly.io
+- **Runpod came first,** because it is the GPU provider in daily use. AWS, Slurm and Kubernetes followed
+- **SkyPilot is on hold.** Revision 2 planned it as a bridge. The native adapters now cover the same four places, so the bridge has nothing left to reach. §9 says when we would pick it up again
+- A provider only obtains and releases machines. Scheduling, retries, checkpoints, logs, budgets and records belong to `sendit`
 
-**What this costs us:** a large dependency for a while, plus discipline. Each SkyPilot feature we lean on is one more thing to rebuild, so §9.2 lists the features we refuse to use.
+**What this costs us:** we follow each provider's API changes ourselves, and clouds beyond these need a plugin.
 
 ### 1.3 Not goals
 
@@ -57,7 +56,7 @@ We want full control of the launch stack. Building every provider first would de
 4. **Nothing is deleted until its copy is verified.** This covers checkpoints, scratch folders and machines
 5. **Every spend has a ceiling set before launch,** and more than one mechanism enforces it
 6. **Say only what is checked.** If a protection is not enforced on a target, `plan` says so
-7. **No SkyPilot-only features.** Everything must also work on the native local provider
+7. **No provider-only features.** Everything must also work on the local provider
 
 ### 2.1 Engineering rules
 
@@ -86,9 +85,9 @@ flowchart TB
 
     subgraph Alloc["AllocationPort"]
         Local["Local (native)"]
-        Fly["Fly.io (native)"]
-        Sky["SkyPilot (temporary)"]
-        Native["Runpod, AWS, Slurm, Kubernetes (native, later)"]
+        Own["SSH (machines you own)"]
+        Cloud["Runpod, AWS, Fly.io"]
+        Shared["Slurm, Kubernetes"]
     end
 
     subgraph Node["Each machine"]
@@ -120,7 +119,7 @@ flowchart TB
 | Agent | Run jobs, save checkpoints, stream logs, enforce the lease | The machine is treated as lost and its jobs move |
 | Blob store | Hold every large file, named by its hash | Jobs keep output locally and retry the upload until the lease ends |
 
-**Local runs** use the same code with the coordinator inside the CLI process. There is no server to set up for small work. `--detach` starts it as a background process.
+**Local runs** use the same coordinator, started in the background by the first command that needs it. It exits after 60 seconds with nothing to do. There is no server to set up, and closing the terminal does not stop a run.
 
 **Cloud runs** need a coordinator that stays on. You point at one that exists, or name a host and `sendit` sets one up (§3.4). Fly.io is the default host and can be swapped. Running the coordinator on the laptop is allowed, and `plan` then warns that scheduling pauses while the laptop sleeps.
 
@@ -140,7 +139,7 @@ The coordinator opens SSH connections to agents. This works behind home networks
 | `StudyPort` | Build a plan, validate outputs, summarize |
 | `SearchPort` | Look at finished jobs and propose new ones |
 | `CredentialPort` | Turn a reference such as `env:NAME` into a credential at run time |
-| `MetricsExportPort` | Copy metrics to W&B, MLflow or files |
+| `TrackerPort` | Copy finished runs to W&B, MLflow or files |
 
 **One allocation port covers clouds and queues.** A provider's only job is to get N machines with an agent running on them. On AWS that means creating instances. On Slurm it means submitting a job whose command is the agent. After that, everything is the same.
 
@@ -190,14 +189,16 @@ credential = "ssh-agent"
 
 #### What a host must provide
 
-We publish the coordinator as one container image. Any host that offers these things can run it:
+The coordinator travels as one package archive with the agents inside, so a host needs Python 3.12 and no image registry. Any host that offers these things can run it:
 
-1. One container that is never stopped for being idle
+1. One process that is never stopped for being idle
 2. A disk that survives restarts
 3. Outgoing HTTPS and SSH
 4. A way in: HTTPS, or an SSH tunnel with no public port
 
 A host adapter has three functions and no scheduling logic. We ship `fly`, `ssh` and `local`. Kubernetes, AWS and others can be added as plugins without changing `sendit`, and all of them run the same host test suite.
+
+The `ssh` host restarts a crashed coordinator, but not after the machine itself reboots. Run `sendit coordinator up` again then.
 
 #### The Fly.io host
 
@@ -225,7 +226,7 @@ A value pasted directly into a file is rejected with a message showing how to fi
 
 #### Staying safe when the coordinator moves or dies
 
-- **The ledger is copied to the store** after every job commit, and at least once a minute. Losing the host's disk does not lose the run. A cloud coordinator therefore requires a `[store]`
+- **The ledger is copied to the store** after every job commit, and at least once a minute. Losing the host's disk does not lose the run. Without a `[store]` there is no second copy, so `coordinator up` warns and `coordinator move` refuses
 - **Only one coordinator is in charge.** Each start raises a number stored with the ledger. Agents refuse orders from a lower number
 - **After a loss,** a new coordinator restores the ledger, lists the machines it owns and asks each agent what it is running
 
@@ -268,7 +269,7 @@ Rules:
 
 Jobs return a small JSON record and may declare named file outputs such as checkpoints. A later stage lists the outputs it needs and receives local paths. The JSON channel is capped at 1 MiB. Everything larger is a blob.
 
-With an S3-compatible store, agents upload and download directly using short-lived links, so no storage password reaches a machine. Without one, the coordinator copies files over SSH, which suits small runs only.
+With an S3-compatible store, agents upload and download directly using short-lived links, so no storage password reaches a machine. One file may be up to 5 GB, the limit of a single S3 upload. A larger one fails with advice to split it. Without one, the coordinator copies files over SSH, which suits small runs only.
 
 ---
 
@@ -320,7 +321,7 @@ sha256 = "95b6ce0a623031ddc1c4fa102bfd8a9ddbe09d87ab61720141a3b977d8289b4a"
 name = "phase1"
 tasks = ["p1_lfu", "p1_panels", "p1_slot_write_attn", "p1_slot_no_vmag", "p1_slot_sealed_occ"]
 outputs = [{ name = "weights", path = "phase1" }]
-resources = { gpus = 1, vram_gb = 10, cpus = 1 }
+resources = { gpus = 1, vram_gb = 10, max_jobs_per_gpu = 3, cpus = 1 }
 timeout = "40m"
 
 [[stages]]
@@ -329,7 +330,7 @@ tasks = ["track1_prose", "track2_bpe", "track3_babilong"]
 inputs = ["phase1.weights"]
 datasets = ["wikitext2_bpe4096", "babilong_qa1"]
 outputs = [{ name = "audit_bundle", path = "audit" }]
-resources = { gpus = 1, vram_gb = 10, cpus = 1 }
+resources = { gpus = 1, vram_gb = 10, max_jobs_per_gpu = 3, cpus = 1 }
 timeout = "75m"
 checkpoint_every = "10m"
 
@@ -382,43 +383,26 @@ checkpoint_every = "20m"
 
 ```toml
 # targets/runpod-5090.toml
-backend = "skypilot"
-infra = "runpod"
-nodes = 6
+backend = "runpod"
+total_gpus = 6
+shapes = ["1x6", "2x3", "6x1"]
+wait_for_stock = "30m"
 retries = 1
 
 [node]
 gpu = "RTX5090"
-gpus = 1
 
 [lease]
 length = "3h"
 renew = false
 max_budget_usd = 30.00
-max_hourly_usd_per_node = 1.39
-```
-
-```toml
-# targets/fly-cpu.toml
-backend = "fly"
-region = "iad"
-nodes = 4
-retries = 1
-
-[node]
-size = "performance-16x"
-
-[lease]
-length = "3h"
-renew = false
-max_budget_usd = 15.00
-max_hourly_usd_per_node = 0.7334
+max_hourly_usd_per_gpu = 1.39
 ```
 
 ```toml
 # targets/aws-train.toml
-backend = "skypilot"
-infra = "aws/us-east-1"
+backend = "aws"
+region = "us-east-1"
 nodes = 4
 spot = true
 retries = 5
@@ -432,9 +416,30 @@ length = "6h"
 renew = true
 max_budget_usd = 18000.00
 max_hourly_usd_per_node = 60.00
+
+[options]
+security_groups = ["sg-0123456789abcdef0"]
 ```
 
-**Replacing SkyPilot for a provider means changing `backend`.** `backend = "skypilot"`, `infra = "runpod"` becomes `backend = "runpod"`. Study files and stored results do not change. GPU names are ours, and each adapter translates them.
+**Changing provider means changing `backend`.** Study files and stored results do not change. GPU names are ours, and each adapter translates them.
+
+**Two ways to ask for machines:**
+
+- `nodes` with `node.gpus` asks for machines of one exact size
+- `total_gpus` asks for a number of GPUs in any shape. `shapes` is tried in order, written as machines × GPUs. `1x6` is often in stock when `6x1` is sold out. Work starts as soon as some GPUs arrive, and different sizes can be mixed. If nothing arrives within `wait_for_stock`, the run ends with the reason and no bill
+
+### 5.4 What each provider needs
+
+| Backend | Reaches it with | Notes |
+|---|---|---|
+| `local` | Nothing | This computer |
+| `ssh` | Your SSH agent | A list of machines you own |
+| `runpod` | API v2 key | No spot pods, because v2 has none |
+| `aws` | Signed EC2 calls, no AWS SDK | Needs `security_groups` or `ssh_from`. `sendit` never opens SSH to the world by itself. Machine images are used and container images refused. No fast networking between machines (EFA) |
+| `slurm` | `sbatch` on this computer, or over SSH with `login` | One Slurm job per machine. Needs a shared home folder. The time limit is the hard stop |
+| `kubernetes` | Your `kubectl` | One Job per machine, without access to the cluster's own API. The context is fixed when the run starts |
+
+Slurm and Kubernetes report no price, so they need no `[lease]`. Without one, `options.hours` (default 24) is the hard stop.
 
 ---
 
@@ -470,14 +475,28 @@ They talk over a local socket, so stray prints cannot corrupt the protocol. The 
 
 ### 6.3 Packing several jobs on one GPU
 
-Jobs declare `vram_gb`, and the scheduler packs until the GPU is full. With 32 GB and 10 GB jobs that is three per GPU.
+Two limits decide how many jobs share a GPU, and the lower one wins:
+
+- `vram_gb` is the memory each job may use. With 32 GB and 10 GB jobs, memory allows three
+- `max_jobs_per_gpu` is how many may run at once. Free memory does not mean free compute: eight 10 GB jobs fit on an 80 GB A100, while three may already use all of it
+
+`vram_gb` without `max_jobs_per_gpu` is refused, so nobody shares a GPU by accident.
 
 Turning off JAX preallocation does not cap memory, so declaring a size is not enough by itself:
 
 - JAX jobs also get a memory fraction matching their request
 - The agent watches use per process and stops the job that exceeds its own request, not its neighbours
 - Where per-process readings are not available, `plan` reports packing as **not enforced**
-- `sendit smoke` measures real peak memory and suggests a value
+- `sendit smoke` measures peak memory and compute, and suggests both values
+
+#### Compiling once
+
+JAX and `torch.compile` can spend minutes compiling a program that every seed shares. All GPUs of a machine use one cache:
+
+- The first job of each program compiles while the others wait, for at most `compile_wait` (default 5 minutes)
+- The cache is saved to the store when a machine ends, so the next launch starts warm. Copies are kept apart by GPU model, driver and environment
+- If the first job crashes, the others stop waiting
+- Repeat jobs and jobs that read sealed data never share. `share_compiled = false` turns it off for a stage
 
 ### 6.4 When things fail
 
@@ -498,7 +517,28 @@ Each attempt has a number. Results from an older attempt are refused after a new
 
 ### 6.5 Adding work while running
 
-A plan can grow but never change: new jobs may be added, and existing jobs are never edited. This supports early stopping, random search and evolutionary search through `SearchPort`. Each addition records which finished jobs led to it. A plan marked `fixed = true` refuses additions, and 0002 builds on that.
+A plan can grow but never change: new jobs may be added, and existing jobs are never edited. Each addition records which finished jobs led to it. A study marked `fixed = true` refuses additions.
+
+Search uses this. It runs on the coordinator, so it continues with the laptop closed:
+
+```toml
+[search]
+method = "evolve"
+trials = 60
+at_once = 8
+metric = "val_accuracy"
+better = "higher"
+patience = 20
+
+[search.space]
+lr = { low = 1e-5, high = 1e-2, log = true }
+n_layers = [2, 4, 8]
+```
+
+- Methods are `random`, `grid`, `evolve`, or your own class as `module:Class`
+- `stop_early` with `watch` ends poor trials while they run
+- A failed trial does not fail the run. A search method that crashes ends its own run and no other
+- Search works in explore mode only, and every trial counts as tuning effort in 0002
 
 ---
 
@@ -510,7 +550,7 @@ A plan can grow but never change: new jobs may be added, and existing jobs are n
 - Spend counts every machine from request to confirmed release, including replacements
 - A lease with `renew = true` extends only when spend so far, plus the next period for every machine, fits the budget. This replaces the old 24-hour limit
 - At 80% of budget the user is told. Before the ceiling, jobs get a signal to save a checkpoint and stop
-- `max_hourly_usd_per_node` rejects expensive machines, and the real price is recorded at launch
+- `max_hourly_usd_per_node` or `max_hourly_usd_per_gpu` rejects expensive machines, and the real price is recorded at launch
 - Storage and network charges are estimated separately and labelled as estimates
 
 ### 7.2 Four independent ways a machine gets stopped
@@ -523,15 +563,16 @@ A plan can grow but never change: new jobs may be added, and existing jobs are n
 | Provider | Provider-side timer | Note |
 |---|---|---|
 | Runpod | [`stopAt`](https://docs.runpod.io/pods/pod-lifecycle.md) on the pod | It **stops** the pod and does not delete it. Volume storage keeps billing, so the reaper must delete it |
-| AWS | None confirmed yet | [`InstanceInitiatedShutdownBehavior=terminate`](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/Using_ChangingInstanceInitiatedShutdownBehavior.html) turns the agent's shutdown into a termination. EventBridge Scheduler is a candidate to test |
+| AWS | EventBridge Scheduler, when `scheduler_role` is set | [`InstanceInitiatedShutdownBehavior=terminate`](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/Using_ChangingInstanceInitiatedShutdownBehavior.html) turns the machine's own shutdown, set at first boot, into a termination. If the schedule cannot be made, the instance is terminated at once |
+| Slurm | `--time` | The queue ends the job |
+| Kubernetes | `activeDeadlineSeconds` | The cluster ends the Job |
 | Fly.io | No lifetime setting found | Use [`auto_destroy`](https://docs.fly.io/machines/api/machines-resource) with the agent as the main process, so the machine goes when the agent exits |
-| Through SkyPilot | None documented | Use autodown with `wait_for: none`. [Its timer runs on the machine](https://docs.skypilot.ai/en/latest/reference/auto-stop.html), so it does not count as provider-side |
 
 `plan` shows which of the four are active for the chosen target.
 
 ### 7.3 Knowing which machines are ours
 
-The name is written to the ledger **before** the machine is requested. Names look like `sendit-<owner>-<run>-<n>`. We use names because SkyPilot [ignores labels](https://docs.skypilot.ai/en/latest/reference/yaml-spec.html) outside AWS, GCP and Kubernetes. The reaper only touches names in our ledger or with our owner prefix. Other machines on the account are listed and never block a run, so two studies can run side by side.
+The name is written to the ledger **before** the machine is requested. Names look like `sendit-<owner>-<run>-<n>`. The reaper only touches names in our ledger or with our owner prefix. Other machines on the account are listed and never block a run, so two studies can run side by side.
 
 ---
 
@@ -546,10 +587,13 @@ The name is written to the ledger **before** the machine is requested. Names loo
 | `status`, `logs`, `attach` | Watch a run from any machine |
 | `cancel` | Stop chosen jobs or a whole run, keeping finished results |
 | `down`, `reap` | Release a run's machines. Find and release leftovers |
+| `search`, `trials` | Start a run that adds trials as it learns. List them, best first |
+| `export` | Copy a run to files, MLflow or W&B. Sending twice makes no copies |
+| `mcp` | Serve AI agents (§8.3) |
 | `coordinator up / status / move / down` | Manage the always-on coordinator |
 | `check`, `freeze`, `amend`, `audit`, `report`, `data` | The rigor commands, defined in 0002 |
 
-Every command supports `--json` and has documented exit codes. `run` accepts `--request-id`, so repeating a call cannot launch twice. Without a terminal, a paid run needs an explicit `--max-usd`. These rules make the CLI safe for AI agents and CI. An MCP server comes later as a thin layer on top. It is read-only by default and can spend only up to a limit the user grants.
+Every command supports `--json` and has documented exit codes. `run` accepts `--request-id`, so repeating a call cannot launch twice. Without a terminal, a paid run needs an explicit `--max-usd`. These rules make the CLI safe for AI agents and CI. Exit codes: 0 worked, 1 a job or check failed, 2 bad input, 3 refused, 4 cannot connect.
 
 ### 8.1 `sendit plan`
 
@@ -557,16 +601,16 @@ Every command supports `--json` and has documented exit codes. `run` accepts `--
 $ sendit plan study.toml --target targets/runpod-5090.toml
 
 Study        natural-prose-lfu-babilong
-Machines     6 × 1 RTX 5090 (32 GB) through SkyPilot on Runpod
+Machines     6 RTX 5090 (32 GB) on Runpod, as 1x6, 2x3 or 6x1
 Jobs         54 total: 30 phase1, 18 phase2, 6 merge
 Reuse        0 already done, 54 to run
-Packing      3 jobs per GPU by VRAM request, 18 at once
+Packing      3 jobs per GPU, 18 at once
 Time         up to 2h 40m if every job hits its timeout (simulated, before retries)
 Lease        3h 00m, leaving 20m spare
 Cost         ceiling $25.02 of $30.00 budget
 Checkpoints  phase2 every 10m. phase1 and merge restart from zero
 Data         2 datasets, both match their SHA-256
-Protections  teardown yes · agent clock yes · provider timer NO · reaper yes
+Protections  teardown yes · agent clock yes · provider timer yes · reaper yes
 Warning      coordinator is on this laptop: scheduling pauses if it sleeps
 ```
 
@@ -599,59 +643,32 @@ sequenceDiagram
     User->>C: sendit status
 ```
 
+### 8.3 AI agents
+
+`sendit mcp` lets an AI agent use `sendit` over MCP. It can only read by default:
+
+- `--allow-run` lets it start explore runs. `--max-usd` is its total spending limit, and the default is 0
+- It gets its own token, which expires in a week and is revoked when the server exits. Everything it does is recorded as done by an agent
+- It can only use study files inside the project, and it cannot approve plans or open sealed data
+
 ---
 
-## 9. SkyPilot: how we use it and how we replace it
+## 9. SkyPilot, and when a provider counts as proven
 
-### 9.1 The adapter
+### 9.1 SkyPilot is on hold
 
-- Lives in `sendit.adapters.providers.skypilot` and installs with `sendit[skypilot]`
-- `deeplint` bans `import sky` everywhere else
-- Pinned to one minor version. Upgrades must pass the provider test suite
-- One SkyPilot cluster per machine group, started with our agent as the setup step
-- Its calls [return request IDs](https://docs.skypilot.ai/en/latest/reference/async.html), which map onto our asynchronous `AllocationPort`
-- `max_hourly_cost` is passed through. SkyPilot documents no total budget, so §7 does that work
-- SkyPilot names, types and IDs never appear in job IDs, commits or study files. The ledger keeps them in one opaque provider field
+No SkyPilot code exists. We would add an adapter only for a cloud that we do not cover and somebody needs. If so, it obtains and releases machines and does nothing else. Its managed jobs, pools, mounts, logs and dashboard stay unused, because each would become one more thing to rebuild.
 
-### 9.2 Features we do not use
+### 9.2 When a provider counts as proven
 
-| SkyPilot feature | Why not | Ours |
-|---|---|---|
-| Managed jobs and recovery | We would have to rebuild recovery later | Scheduler and checkpoints (§6) |
-| Pools and job groups | Same, and [each pool worker runs one job at a time](https://docs.skypilot.ai/en/latest/examples/pools.html) | GPU packing (§6.3) |
-| Bucket mounts and file mounts | They would leak into stored results | Blob store (§4) |
-| Its logs, queue and dashboard | They would split the record in two | Ledger and `sendit logs` |
+Every adapter passes its tests against a pretend service in CI. That catches our mistakes and not the provider's surprises. A provider is called proven after all four pass on the real service, with the results in the repository:
 
-This gives up some free features now. It keeps replacement down to one adapter per provider.
-
-### 9.3 Replacement order
-
-```mermaid
-flowchart LR
-    A["Local + Fly.io<br/>native from day one"] --> B["Runpod native"]
-    B --> C["AWS native"]
-    C --> D["Slurm native"]
-    D --> E["Kubernetes native"]
-    E --> F["SkyPilot leaves<br/>the main package"]
-```
-
-Runpod goes first because it is the GPU provider in daily use. Slurm and Kubernetes go last because they need real clusters to test on.
-
-### 9.4 When a native adapter takes over
-
-All five must pass, and the results go in the repository:
-
-1. **Same tests.** It passes the full provider suite, including every failure drill in §11
-2. **Same results.** One reference study gives the same job IDs and equivalent outputs through both backends
+1. **Same tests.** The failure drills in §11 pass
+2. **Same results.** One reference study gives the same job IDs and equivalent outputs there and locally
 3. **No leaks.** 100 scripted create-and-kill cycles leave zero machines. This only shows the leak rate is below about 3%, so the reaper stays on
-4. **At least as fast.** Median time from `run` to first job is no worse than through SkyPilot over 20 launches
-5. **Better in one way that matters,** such as a real provider-side timer or faster recovery
+4. **Known speed.** The median time from `run` to first job is recorded over 20 launches
 
-Then the native backend becomes the default for that provider. SkyPilot stays selectable for one release and is removed for that provider after it.
-
-**The end:** when all four native adapters are the default, the SkyPilot adapter moves out of the main package. If nobody needs it for clouds we do not cover, we delete it.
-
-**The warning sign:** if a feature request can only be met by using more of SkyPilot, we build the native version or say no.
+These cost money, so a person starts them. None has been run yet.
 
 ---
 
@@ -713,18 +730,16 @@ Spec 0002 defines how `sendit` keeps experiments scientifically honest. That onl
 
 ## 13. Build order
 
-Each milestone ends with something you can run.
-
-| # | Build | Done when |
+| # | Built | Checked by |
 |---|---|---|
-| 1 | Job IDs, new store, file passing, stage graph, typed axes | Phase 2 loads phase 1 weights locally. Adding a seed runs one seed |
-| 2 | Rust agent, shim, ledger, detach and attach, checkpoints | A local run survives `kill -9` of the CLI and of a job |
-| 3 | SkyPilot adapter, Fly.io adapter, blob store, budgets, reaper, remote coordinator with `fly` and `ssh` hosts | The §8.1 study finishes on Runpod with the laptop closed, using each host |
-| 4 | Resource requests, GPU packing, multi-machine jobs, spot recovery | A 2 × 8 GPU job survives losing a machine |
-| 5 | The rigor features in 0002, in the order it gives | The SwaSlot comparison runs from tuning to report |
-| 6 | Native Runpod | It passes §9.4 and becomes the default |
-| 7 | Search port, W&B and MLflow export, MCP server | An AI agent runs a budget-limited search unattended |
-| 8 | Native AWS, then Slurm, then Kubernetes | SkyPilot leaves the main package |
+| 1 | Job IDs, store, file passing, stage graph, typed axes | `test_basics.py` |
+| 2 | Rust agent, shim, ledger, background coordinator, checkpoints | `test_crashes.py`, `test_commands.py` |
+| 3 | Native Runpod, blob store, budgets, reaper, flexible shapes, `ssh` host | `test_runpod.py`, `test_stock.py`, `test_bucket.py`, `test_hosts.py` |
+| 4 | GPU sharing, shared compiler cache, jobs across machines, spot recovery | `test_compiled.py`, `test_many_machines.py` |
+| 5 | The rigor features in 0002 | `test_rigor.py`, `test_labels.py`, `test_anchors.py` |
+| 6 | Search, W&B, MLflow and file export, MCP server | `test_search.py`, `test_connect.py` |
+| 7 | Native AWS, Slurm and Kubernetes | `test_clouds.py` |
+| 8 | Fly.io, as a coordinator host and for CPU jobs | Not yet |
 
 ### 13.1 What changes in the code we already have
 
@@ -751,6 +766,17 @@ What stays: the ring structure, strict parsing, the `deeplint` policies, determi
 
 ## 14. Open questions
 
-1. **Does SkyPilot's `wait_for: none` autodown fire on Runpod while a job is still running?** The documentation suggests it does. Test it before milestone 3
-2. **Can AWS give us a provider-side one-time terminate?** Test EventBridge Scheduler with `TerminateInstances`
+1. **Does Runpod's `stopAt` also delete a pod that has `terminateOnExit`?** If not, a stopped pod waits for the reaper
+2. **Does EventBridge accept our one-time terminate target?** The exact target name is inferred from the documentation
 3. **Does `docs/lineage.md` belong here?** It documents the SwaSlot paper rather than this tool. Proposed: move it to that project
+
+---
+
+## 15. Not yet checked against the real thing
+
+Everything above is tested on macOS against pretend services. These have not been tried:
+
+- Any real cloud account, GPU, Slurm queue or Kubernetes cluster
+- Any real SSH server, S3 bucket, MLflow server or W&B account
+- The agent running on Linux. It is built for x86-64 and ARM, and only the macOS build has run
+- JAX and PyTorch jobs, including the compiler cache with a real compiler

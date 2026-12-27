@@ -1,6 +1,6 @@
 # 0002 · Experiments you can trust
 
-- **Status:** Draft (2026-12-27)
+- **Status:** Revision 2 (2026-12-27). Built. Every drill in §12.3 passes on one computer. The first real study (§13) has not been run
 - **Scope:** How `sendit` helps people and AI agents run honest experiments and report them fairly
 - **Builds on:** [0001](0001_initial_spec.md), which launches jobs and records what happened
 
@@ -84,6 +84,8 @@ flowchart LR
 4. What is the smallest difference that would matter?
 5. What is supposed to differ between the arms?
 
+With several baselines it also names the **main rival**, the one that decides the claim (§6.1). You can set it with `primary`. Otherwise `freeze` picks the baseline that scored best while exploring and writes the choice into the plan. Without explore scores it refuses and asks you to name one.
+
 It fills in everything else from the study file and the history: chosen settings, tuning record, seeds, statistical test, code, data and evaluator hashes, and the list of jobs. The answers live in `study.toml`:
 
 ```toml
@@ -94,6 +96,7 @@ metric = "edit_accuracy"
 better = "higher"
 treatment = "slot"
 baselines = ["lfu", "h2o", "delta", "titans"]
+correction = "holm"
 unit = "seed"
 min_effect = 0.02
 
@@ -155,7 +158,7 @@ Noise         0.018 between paired seeds, measured in your explore runs
 Seeds         14, giving about 87% odds of detecting a 0.02 difference
               8 seeds would give about 32%. 12 would give about 77%
 Jobs          70 training, 70 scoring, 3 repeats
-Test          exact sign-flip on paired seeds, corrected for 4 comparisons
+Test          exact sign-flip on paired seeds, corrected for 4 comparisons (holm)
 Tuning        slot 34 trials, every other arm 20
 Sealed data   mqar_edit_test, never opened before
 Labels        SERIOUS  Unequal tuning: slot had 1.7 times the trials of the others
@@ -166,7 +169,7 @@ Freeze this plan? It can still be amended, and amendments are shown in the repor
 
 ### 3.3 Where it lives
 
-The coordinator holds the frozen plan. A copy is written into the repository for reading, and editing that copy does nothing. This matters most with AI agents: in [one experiment](https://arxiv.org/pdf/2612.15554), four agents edited a frozen file to get past a failed check.
+The coordinator holds the frozen plan. A copy, `<study>.frozen.json`, is written beside the study file for reading, and editing that copy does nothing. This matters most with AI agents: in [one experiment](https://arxiv.org/pdf/2612.15554), four agents edited a frozen file to get past a failed check.
 
 `run --confirm` always uses the coordinator's version. If the working files no longer match, it stops, shows the difference and offers two choices: go back, or amend.
 
@@ -179,7 +182,9 @@ The coordinator holds the frozen plan. A copy is written into the repository for
 | Before sealed data is opened | The change and reason are listed in the report. The claim keeps full standing |
 | After sealed data is opened | The claim gets the serious label "Plan changed after results", and the original plan's result is shown beside it |
 
-**Proving when a plan was frozen.** Ledger entries are chained, so each one contains the hash of the one before. If `[anchor]` is set, the plan's hash is also published somewhere you do not control, such as a pushed git tag, a timestamp service or OSF. This proves the plan existed at that time. It does not prove what else happened.
+Changing only `[audit]`, `[practice]`, `[controls]` or `[anchor]` does not touch the test itself, so it never triggers that label. An amended plan keeps the seeds it already drew.
+
+**Proving when a plan was frozen.** Ledger entries are chained, so each one contains the hash of the one before. If `[anchor]` is set, the plan's hash is also published somewhere you do not control, such as a pushed git tag (`git-tag`) or a signed timestamp service (`timestamp`). Others can be added as plugins. This proves the plan existed at that time. It does not prove what else happened.
 
 ---
 
@@ -187,7 +192,7 @@ The coordinator holds the frozen plan. A copy is written into the repository for
 
 ### 4.1 How it works
 
-1. `sendit data seal` encrypts the file, stores it, and gives the key to the coordinator only
+1. `sendit data seal` encrypts the file on your computer, uploads only the encrypted copy, and gives the key to the coordinator only
 2. It runs overlap checks against the training and tuning data, and reports counts without showing rows
 3. Only jobs in a frozen confirm plan receive the key. It is held in memory and discarded when the job ends
 4. Every opening is recorded: which job, which plan, when, and who started it
@@ -221,8 +226,8 @@ Some tests cannot be split. In language modelling the text is its own answer. Th
 Uneven tuning can invent a winner. In our simulation of two identical methods, 50 trials against 5 made the first look better 91% of the time. A [large study of GANs](https://arxiv.org/abs/1711.10337) found that most models reach similar scores with enough tuning.
 
 - `sendit run --tune` gives every arm the same number of trials, the same search method and the same data
-- **Every explore job counts toward its arm,** including ones launched by hand. Otherwise extra effort on your own method would be invisible
-- We compare both trial counts and GPU hours. An arm below 80% of the largest gets a label
+- **Every explore run counts toward its arm,** including failed ones, searches and ones launched by hand. A trial is one distinct group of settings. Self-tests, code checks and audits do not count
+- An arm with fewer than 80% of the most trials gets the serious label "Unequal tuning". Equal trials with unequal GPU hours get only a note, because some methods are simply slower
 - A baseline run with published settings and no tuning is allowed, and labelled "Baseline not tuned here"
 - `freeze` picks settings using the rule in `[tuning]`, so nobody picks them by hand
 
@@ -254,9 +259,13 @@ An arm can carry a `reference` value. If our run of that baseline misses it by m
 | What is counted | One paired difference per seed | Seeds are the independent repeats |
 | Test | Exact sign-flip on the paired differences | Works with few seeds and needs no bell curve. It assumes differences are symmetric when there is no real effect |
 | Interval | The same test turned into a range | The interval and the test always agree |
-| Several baselines | Bonferroni | Simple, strict, and gives matching intervals |
+| Several baselines | One main rival, named before the run, decides the claim at the full 5% | Keeps 6 to 8 seeds useful, and those are the sizes people can afford |
 | Error rate | 5% across all claims in the plan | Convention |
 | Stopping | Fixed number of seeds | No looking early |
+
+**The other baselines are still shown.** They share a separate 5%, so their ranges are wider, and they never decide the claim. If one of them beats the main rival in the confirm run, the report says "Named rival was not the strongest".
+
+**To claim a win over every baseline,** set `correction = "holm"` or `"bonferroni"`. Both need more seeds. Holm is less strict, but it can give the size of a difference only when every comparison passes. Otherwise a win is reported as "size uncertain".
 
 **Why not the usual bootstrap?** In our simulation, a "95%" percentile bootstrap interval contained the truth only about 86% of the time with 6 seeds, 88% with 8 and 91% with 12. It claims more certainty than it has at the sizes people really use.
 
@@ -264,7 +273,7 @@ Other tests can be named at freeze time, including your own function. A custom o
 
 ### 6.2 How many seeds
 
-Below are the approximate odds of detecting a real difference, from our simulation. The difference is measured against the noise between paired seeds.
+Below are the approximate odds of detecting a real difference, from our simulation. With the default main rival, read the first column. The other two are Bonferroni across four baselines. The difference is measured against the noise between paired seeds.
 
 | Seeds | 1 baseline, difference = noise | 4 baselines, difference = noise | 4 baselines, difference = 1.5 × noise |
 |---:|---:|---:|---:|
@@ -273,7 +282,7 @@ Below are the approximate odds of detecting a real difference, from our simulati
 | 10 | 80% | 53% | 89% |
 | 12 | 89% | 68% | 97% |
 
-With 6 seeds the smallest possible p-value is 0.031, so a claim against two or more baselines can never pass. `freeze` says so. It recommends the fewest seeds that give 80% odds of detecting `min_effect`, using noise measured in your own explore runs.
+With 6 seeds the smallest possible p-value is 0.031, so a corrected claim against two or more baselines can never pass. `freeze` says so. With one main rival, 6 seeds can pass, though only a large difference is likely to. It recommends the fewest seeds that give 80% odds of detecting `min_effect`, using noise measured in your own explore runs.
 
 ### 6.3 Verdicts
 
@@ -303,7 +312,7 @@ During a confirm run, `status` and `logs` show health and training progress. Sco
 
 ### 6.6 Claims without retraining
 
-Many AI experiments compare prompts or fixed models and never train. `unit = "item"` pairs results by test item. The report then notes that the claim covers those fixed models only, and says nothing about retraining luck. Items from the same source, such as questions about one document, can be grouped so they are not counted as independent.
+Many AI experiments compare prompts or fixed models and never train. `unit = "item"` pairs results by test item. The report then notes that the claim covers those fixed models only, and says nothing about retraining luck. Items from the same source, such as questions about one document, can be grouped so they are not counted as independent. The scoring function returns `items` with one score each, and optionally `groups`.
 
 ---
 
@@ -318,7 +327,7 @@ These run in explore mode, on small data, before a freeze:
 | Check | Should happen | Catches |
 |---|---|---|
 | Same arm entered twice under two names | No significant difference | Hidden differences between arms |
-| Labels shuffled | Score falls to chance | Leaks and broken scoring |
+| Labels shuffled | Score falls to chance, set in `controls.chance` | Leaks and broken scoring |
 | Known-good method against a trivial one | Known-good wins | A metric that measures nothing |
 | Same job run twice with the same seed | Nearly equal scores | Hidden randomness |
 
@@ -334,8 +343,9 @@ Scoring is its own stage with its own hash. All arms use the same version, and i
 
 `sendit audit` recomputes the main metric from the saved predictions or checkpoints, using code that shares nothing with the experiment.
 
-- It runs in an environment **without** the banned frameworks installed. This is stronger than checking which modules are loaded, as the first version did
-- **It fails unless it proves otherwise.** The auditor must return a verdict, the number of items checked and the largest difference. An empty answer, zero items, a crash or a timeout all count as failure. Today an empty answer passes
+- It runs in an environment **without** the banned frameworks installed. This is stronger than checking which modules are loaded, as the first version did. Without `audit.lock`, Python starts with no installed packages at all
+- **It fails unless it proves otherwise.** The auditor must return a verdict, the number of items checked and the largest difference. An empty answer, zero items, a crash or a timeout all count as failure
+- Its code is frozen with the plan
 - It must cover every confirm job. Partial coverage is shown as a fraction
 
 ---
@@ -347,8 +357,8 @@ Labels are short, plain and come with a fix. They cannot be edited or removed. T
 | Level | Where it appears | Labels |
 |---|---|---|
 | **Serious** | On the same line as the verdict | Plan changed after results · Audit failed · Code check failed · Unequal tuning · Smaller than repeat noise |
-| **Caution** | At the top of the report | Test data reused · Looked early · Arms differ in ways not declared · Baseline misses its published result · Baseline not tuned here · Mixed GPU models within a pair · Seeds chosen by hand · Custom statistics · Not audited |
-| **Note** | In the details | Public data a pretrained model may have seen · Labels were visible to the experiment · One set of trained models · No outside timestamp |
+| **Caution** | At the top of the report | Test data reused · Looked early · Arms differ in ways not declared · Baseline misses its published result · Baseline not tuned here · Mixed GPU models within a pair · Named rival was not the strongest · Seeds chosen by hand · Custom statistics · Not audited |
+| **Note** | In the details | Public data a pretrained model may have seen · Labels were visible to the experiment · One set of trained models · No outside timestamp · Tuning time differed · Code checks not run · Test data was not sealed · Arms differ, with a reason · An AI agent approved the plan |
 
 Rules for adding labels:
 
@@ -410,7 +420,8 @@ Rules:
 - **The run counts cannot be removed.** Planned always equals finished plus failed plus cancelled plus missing. This is the third hard block
 - Your own `summarizer` output is included in a section called "Author's analysis". It adds to the report and never replaces it
 - Deleting old files to save space keeps the record, its metrics and a "files deleted" mark
-- `report --verify` checks a report against the ledger. Tables exported to LaTeX or CSV carry the same ID
+- No report is given while a confirm run is still going, unless someone already looked early
+- `report --verify` checks a report against the ledger. The ID holds the ledger position, so an old report can be rebuilt after more work. Tables exported to LaTeX or CSV carry the same ID
 - We cannot stop someone from copying one number into a paper. The ID lets a reader ask for the rest
 
 ---
@@ -437,7 +448,7 @@ A clean report means the listed checks passed. It never says "proven" or "certif
 | `StatisticsPort` | Paired results in, interval and verdict out |
 | `AnchorPort` | Publish a hash to an outside service and check it later |
 
-Claims, plans, verdicts and labels are plain values in `domain`. Labels are pure functions of the ledger, so the same history always gives the same labels. Numerical code lives in an adapter, since `domain` and `application` may not import `numpy`. Above 20 pairs, the exact test switches to 100,000 random flips with a fixed seed.
+Claims, plans, verdicts and labels are plain values in `domain`. Labels are pure functions of the ledger, so the same history always gives the same labels. Numerical code lives in an adapter, since `domain` and `application` may not import `numpy`. A repeated job reruns its whole seed, training and scoring, and the job count includes both. Above 20 pairs, the exact test switches to 100,000 random flips with a fixed seed.
 
 ### 12.2 Commands
 
@@ -472,7 +483,7 @@ Claims, plans, verdicts and labels are plain values in `domain`. Labels are pure
 
 ## 13. Build order
 
-This is milestone 5 of 0001, in steps that are each useful alone.
+This is milestone 5 of 0001. All seven steps are built.
 
 | # | Build | Done when |
 |---|---|---|
