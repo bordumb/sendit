@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from ..domain.study import MetricSpec
@@ -114,6 +115,146 @@ def _update_progress(
         live["progress"] = progress
 
 
+@dataclass
+class _LiveState:
+    latest: dict[str, float]
+    summary: dict[str, dict[str, Any]]
+    spark: dict[str, list[float]]
+    warnings: dict[str, dict[str, Any]]
+    events: list[dict[str, Any]]
+    aborts: list[dict[str, Any]]
+
+
+def _record_event(events: list[dict[str, Any]], raw_event: Any, timestamp: float) -> None:
+    if not isinstance(raw_event, Mapping) or not raw_event.get("name"):
+        return
+    events.append(
+        {
+            "time": timestamp,
+            "name": str(raw_event["name"]),
+            "data": dict(raw_event.get("data") or {}),
+        }
+    )
+    if len(events) > MAX_EVENTS:
+        del events[:-MAX_EVENTS]
+
+
+def _reserve_metric_slot(
+    state: _LiveState,
+    name: str,
+    spec: MetricSpec | None,
+    specs: Mapping[str, MetricSpec],
+) -> bool:
+    if name in state.latest or len(state.latest) < MAX_LIVE_METRICS:
+        return True
+    # Prefer configured metrics over excess undeclared metrics.
+    if spec is None:
+        return False
+    drop = next((k for k in state.latest if k not in specs), None)
+    if drop is not None:
+        state.latest.pop(drop, None)
+        state.summary.pop(drop, None)
+        state.spark.pop(drop, None)
+        state.warnings.pop(drop, None)
+    return True
+
+
+def _check_metric_guards(
+    state: _LiveState,
+    name: str,
+    val: float,
+    step: Any,
+    spec: MetricSpec,
+) -> None:
+    if spec.warn_above is not None and val > spec.warn_above:
+        state.warnings[name] = {
+            "kind": "above",
+            "limit": spec.warn_above,
+            "value": val,
+            "step": step,
+        }
+    elif spec.warn_below is not None and val < spec.warn_below:
+        state.warnings[name] = {
+            "kind": "below",
+            "limit": spec.warn_below,
+            "value": val,
+            "step": step,
+        }
+    else:
+        state.warnings.pop(name, None)
+
+    if spec.abort_above is not None and val > spec.abort_above:
+        state.aborts.append(
+            {
+                "metric": name,
+                "kind": "abort_above",
+                "limit": spec.abort_above,
+                "value": val,
+                "step": step,
+            }
+        )
+    elif spec.abort_below is not None and val < spec.abort_below:
+        state.aborts.append(
+            {
+                "metric": name,
+                "kind": "abort_below",
+                "limit": spec.abort_below,
+                "value": val,
+                "step": step,
+            }
+        )
+
+
+def _record_metric(
+    state: _LiveState,
+    name: str,
+    val: float,
+    step: Any,
+    specs: Mapping[str, MetricSpec],
+) -> None:
+    spec = specs.get(name)
+    if not _reserve_metric_slot(state, name, spec, specs):
+        return
+    prev = state.latest.get(name)
+    state.latest[name] = val
+    stat = state.summary.get(name)
+    if stat is None:
+        state.summary[name] = {
+            "min": val,
+            "max": val,
+            "count": 1,
+            "first": val,
+            "prev": None,
+            "trend": "flat",
+        }
+    else:
+        stat["min"] = min(float(stat["min"]), val)
+        stat["max"] = max(float(stat["max"]), val)
+        stat["count"] = int(stat["count"]) + 1
+        stat["prev"] = prev
+        stat["trend"] = _trend(prev, val)
+    buf = state.spark.setdefault(name, [])
+    buf.append(val)
+    if len(buf) >= _SPARK_COMPACT_AT:
+        state.spark[name] = _downsample_spark(buf)
+    if spec is not None:
+        _check_metric_guards(state, name, val, step, spec)
+
+
+def _fold_values(
+    state: _LiveState,
+    values: Any,
+    step: Any,
+    specs: Mapping[str, MetricSpec],
+) -> None:
+    if not isinstance(values, Mapping):
+        return
+    for raw_name, raw_val in values.items():
+        val = _finite_number(raw_val)
+        if val is not None:
+            _record_metric(state, str(raw_name), val, step, specs)
+
+
 def update_live(
     live: dict[str, Any],
     points: Sequence[Mapping[str, Any]],
@@ -124,16 +265,14 @@ def update_live(
 
     Returns a list of abort-guard violations observed in this batch (empty if healthy).
     """
-    latest: dict[str, float] = dict(live.get("latest") or {})
-    summary: dict[str, dict[str, Any]] = {
-        k: dict(v) for k, v in (live.get("summary") or {}).items()
-    }
-    spark: dict[str, list[float]] = {k: list(v) for k, v in (live.get("spark") or {}).items()}
-    warnings: dict[str, dict[str, Any]] = {
-        k: dict(v) for k, v in (live.get("warnings") or {}).items()
-    }
-    events: list[dict[str, Any]] = list(live.get("events") or [])
-    aborts: list[dict[str, Any]] = []
+    state = _LiveState(
+        latest=dict(live.get("latest") or {}),
+        summary={k: dict(v) for k, v in (live.get("summary") or {}).items()},
+        spark={k: list(v) for k, v in (live.get("spark") or {}).items()},
+        warnings={k: dict(v) for k, v in (live.get("warnings") or {}).items()},
+        events=list(live.get("events") or []),
+        aborts=[],
+    )
 
     for point in points:
         ts = float(point.get("time") or default_time)
@@ -142,110 +281,23 @@ def update_live(
         phase = point.get("phase")
         if step is not None or total is not None or phase:
             _update_progress(live, step=step, total=total, phase=phase, timestamp=ts)
-        raw_event = point.get("event")
-        if isinstance(raw_event, Mapping) and raw_event.get("name"):
-            events.append(
-                {
-                    "time": ts,
-                    "name": str(raw_event["name"]),
-                    "data": dict(raw_event.get("data") or {}),
-                }
-            )
-            if len(events) > MAX_EVENTS:
-                events = events[-MAX_EVENTS:]
-        values = point.get("values") or {}
-        if not isinstance(values, Mapping):
-            continue
-        for raw_name, raw_val in values.items():
-            name = str(raw_name)
-            val = _finite_number(raw_val)
-            if val is None:
-                continue
-            spec = specs.get(name)
-            if name not in latest and len(latest) >= MAX_LIVE_METRICS:
-                # Prefer configured metrics over excess undeclared metrics.
-                if spec is None:
-                    continue
-                drop = next((k for k in latest if k not in specs), None)
-                if drop is not None:
-                    latest.pop(drop, None)
-                    summary.pop(drop, None)
-                    spark.pop(drop, None)
-                    warnings.pop(drop, None)
-            prev = latest.get(name)
-            latest[name] = val
-            stat = summary.get(name)
-            if stat is None:
-                summary[name] = {
-                    "min": val,
-                    "max": val,
-                    "count": 1,
-                    "first": val,
-                    "prev": None,
-                    "trend": "flat",
-                }
-            else:
-                stat["min"] = min(float(stat["min"]), val)
-                stat["max"] = max(float(stat["max"]), val)
-                stat["count"] = int(stat["count"]) + 1
-                stat["prev"] = prev
-                stat["trend"] = _trend(prev, val)
-            buf = spark.setdefault(name, [])
-            buf.append(val)
-            if len(buf) >= _SPARK_COMPACT_AT:
-                spark[name] = _downsample_spark(buf)
-            if spec is not None:
-                if spec.warn_above is not None and val > spec.warn_above:
-                    warnings[name] = {
-                        "kind": "above",
-                        "limit": spec.warn_above,
-                        "value": val,
-                        "step": step,
-                    }
-                elif spec.warn_below is not None and val < spec.warn_below:
-                    warnings[name] = {
-                        "kind": "below",
-                        "limit": spec.warn_below,
-                        "value": val,
-                        "step": step,
-                    }
-                else:
-                    warnings.pop(name, None)
-                if spec.abort_above is not None and val > spec.abort_above:
-                    aborts.append(
-                        {
-                            "metric": name,
-                            "kind": "abort_above",
-                            "limit": spec.abort_above,
-                            "value": val,
-                            "step": step,
-                        }
-                    )
-                elif spec.abort_below is not None and val < spec.abort_below:
-                    aborts.append(
-                        {
-                            "metric": name,
-                            "kind": "abort_below",
-                            "limit": spec.abort_below,
-                            "value": val,
-                            "step": step,
-                        }
-                    )
+        _record_event(state.events, point.get("event"), ts)
+        _fold_values(state, point.get("values") or {}, step, specs)
 
-    if latest:
-        live["latest"] = latest
-    if summary:
-        live["summary"] = summary
-    if spark:
-        live["spark"] = {k: v[-MAX_SPARK_POINTS:] for k, v in spark.items()}
-    if warnings:
-        live["warnings"] = warnings
+    if state.latest:
+        live["latest"] = state.latest
+    if state.summary:
+        live["summary"] = state.summary
+    if state.spark:
+        live["spark"] = {k: v[-MAX_SPARK_POINTS:] for k, v in state.spark.items()}
+    if state.warnings:
+        live["warnings"] = state.warnings
     else:
         live.pop("warnings", None)
-    if events:
-        live["events"] = events
+    if state.events:
+        live["events"] = state.events
     live["updated_at"] = default_time
-    return aborts
+    return state.aborts
 
 
 def node_live_from_heartbeat(heartbeat: Mapping[str, Any], now: float) -> dict[str, Any]:
@@ -309,3 +361,15 @@ def format_metric(value: float, spec: MetricSpec | None = None) -> str:
         except (TypeError, ValueError):
             pass
     return f"{value:.4g}"
+
+
+__all__ = [
+    "MAX_EVENTS",
+    "MAX_LIVE_METRICS",
+    "MAX_SPARK_POINTS",
+    "format_metric",
+    "is_non_finite_metric",
+    "node_live_from_heartbeat",
+    "sparkline",
+    "update_live",
+]
