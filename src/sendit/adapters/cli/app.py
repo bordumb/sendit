@@ -18,13 +18,15 @@ from pydantic import ValidationError
 from ...application.compiler import SealedDataError, Selection
 from ...application.operations import explain
 from ...domain.study import Mode
+from ...ports.anchors import AnchorError
 from ...ports.hosts import HostError
+from ...ports.trackers import TrackerError
 from ..api.client import CoordinatorError, CoordinatorUnreachableError
 from ..client import Client, NotReadyError, Report, Study
 from ..config import ConfigError
 from ..hosts.manage import HostManager, NoCoordinatorError
 from ..secrets import CredentialError
-from . import coordinator, rigor, show
+from . import connect, coordinator, rigor, show
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -82,6 +84,8 @@ def run(argv: list[str]) -> int:
         return fail(exc.kind, str(exc), 4 if exc.kind == "unauthorized" else 3)
     except HostError as exc:
         return fail("host", str(exc), 4)
+    except (TrackerError, AnchorError) as exc:
+        return fail("unreachable", str(exc), 4)
     except PermissionError as exc:
         return fail("refused", str(exc), 3)
     except (CoordinatorUnreachableError, CredentialError) as exc:
@@ -523,6 +527,8 @@ def need_coordinator(client: Client) -> None:
 
 
 rigor.register(app)
+app.command("export")(connect.export)
+app.command("mcp")(connect.mcp)
 app.add_typer(
     coordinator.group,
     name="coordinator",
