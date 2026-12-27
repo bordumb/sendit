@@ -22,6 +22,7 @@ class EntryType(StrEnum):
     JOB_REUSED = "job_reused"
     ATTEMPT_STARTED = "attempt_started"
     ATTEMPT_FAILED = "attempt_failed"
+    RANK_DONE = "rank_done"
     CHECKPOINT = "checkpoint"
     METRICS = "metrics"
     JOB_DONE = "job_done"

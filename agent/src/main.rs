@@ -85,18 +85,26 @@ fn need<'a>(options: &'a HashMap<String, String>, name: &str) -> &'a str {
     options.get(name).map_or_else(|| fail(&format!("--{name} is required")), String::as_str)
 }
 
+fn new_folder(options: &HashMap<String, String>) -> io::Result<PathBuf> {
+    fs::create_dir_all(named_folder(options))?;
+    folder(options)
+}
+
+/// Find an agent's folder without creating it, so that looking never leaves a trace.
 fn folder(options: &HashMap<String, String>) -> io::Result<PathBuf> {
+    named_folder(options).canonicalize()
+}
+
+fn named_folder(options: &HashMap<String, String>) -> PathBuf {
     let text = need(options, "dir");
-    let path = match text.strip_prefix("~/") {
+    match text.strip_prefix("~/") {
         Some(rest) => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
         None => PathBuf::from(text),
-    };
-    fs::create_dir_all(&path)?;
-    path.canonicalize()
+    }
 }
 
 fn serve(options: &HashMap<String, String>) -> io::Result<()> {
-    let dir = folder(options)?;
+    let dir = new_folder(options)?;
     let lock =
         OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
     // SAFETY: the file stays open for the life of the process.
@@ -143,7 +151,7 @@ fn ping(dir: &Path) -> Option<Value> {
 }
 
 fn start(options: &HashMap<String, String>) -> io::Result<()> {
-    let dir = folder(options)?;
+    let dir = new_folder(options)?;
     if ping(&dir).is_none() {
         let log = OpenOptions::new().create(true).append(true).open(dir.join("agent.log"))?;
         let mut command = Command::new(std::env::current_exe()?);

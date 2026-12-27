@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -77,6 +77,7 @@ class Target(DomainModel):
     max_replacements: int | None = Field(default=None, ge=0)
     node: NodeSpec = NodeSpec()
     lease: Lease | None = None
+    isolation: Literal["declared", "enforced"] = "declared"
     options: dict[str, Any] = Field(default_factory=dict)
 
     @property

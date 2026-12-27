@@ -52,7 +52,7 @@ fn converse(agent: &Arc<Agent>, stream: UnixStream) -> io::Result<()> {
                 && epoch.replace(number).is_none()
             {
                 send(&output, &json!({ "reply": id, "ok": true, "value": value }))?;
-                stream_events(agent.clone(), output.clone(), open.clone(), since);
+                stream_events(agent.clone(), output.clone(), open.clone(), number, since);
                 continue;
             }
             greeting
@@ -83,6 +83,7 @@ fn stream_events(
     agent: Arc<Agent>,
     output: Arc<Mutex<UnixStream>>,
     open: Arc<AtomicBool>,
+    epoch: u64,
     since: u64,
 ) {
     std::thread::spawn(move || {
@@ -92,6 +93,10 @@ fn stream_events(
                 return;
             };
             offset = end;
+            if !agent.in_charge(epoch) {
+                let _ = send(&output, &json!({ "replaced": true }));
+                return;
+            }
             let sent = if bytes.is_empty() {
                 send(&output, &agent.heartbeat())
             } else {

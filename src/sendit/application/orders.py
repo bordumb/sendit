@@ -1,0 +1,191 @@
+"""Turning a job into the exact order an agent carries out."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from pathlib import PurePosixPath
+from typing import Any
+
+from ..domain.jobs import BlobKind, BlobRef, DataPart, DataRef, Job, split_seed
+from ..domain.placement import Assignment
+from ..domain.study import StudyDocument
+from ..domain.wire import (
+    BlobSource,
+    DataFile,
+    EnvironmentSetup,
+    InputFile,
+    JobOrder,
+    OutputWanted,
+    RankPlan,
+    ResumePoint,
+)
+from ..ports.secrets import SealedDataPort
+from ..ports.storage import BlobStorePort
+from .commits import read_tree
+from .state import JobState, RunState, blob
+
+
+class OrderBuilder:
+    """Builds orders for one run."""
+
+    def __init__(self, blobs: BlobStorePort, sealed: SealedDataPort) -> None:
+        """Remember where files and sealed keys come from."""
+        self._blobs = blobs
+        self._sealed = sealed
+
+    def source(self, ref: BlobRef) -> BlobSource:
+        """Describe a file, with links where the store has them."""
+        links: dict[str, str] = {}
+        if ref.kind is BlobKind.TREE and self._blobs.local_root is None:
+            for item in read_tree(self._blobs, ref).values():
+                if link := self._blobs.download_link(item.sha256):
+                    links[item.sha256] = link
+        return BlobSource(
+            sha256=ref.sha256,
+            size=ref.size,
+            kind=ref.kind,
+            link=self._blobs.download_link(ref.sha256),
+            file_links=links,
+        )
+
+    def needs(self, order: JobOrder) -> tuple[str, ...]:
+        """List every file the agent must have before it can start."""
+        sources = [item.blob for item in (*order.inputs, *order.datasets)]
+        sources += [order.code] if order.code else []
+        sources += [order.setup.archive] if order.setup else []
+        sources += [order.resume.blob] if order.resume else []
+        names: list[str] = []
+        for item in sources:
+            if item.link is not None:
+                continue
+            if item.kind is BlobKind.TREE:
+                ref = BlobRef(sha256=item.sha256, size=item.size, kind=item.kind)
+                names += [file.sha256 for file in read_tree(self._blobs, ref).values()]
+            names.append(item.sha256)
+        return tuple(names)
+
+    def setup(self, run: RunState) -> EnvironmentSetup | None:
+        """Describe how to build the environment, if the study has one."""
+        build = run.submission.environment
+        if build is None:
+            return None
+        return EnvironmentSetup(
+            key=build.key,
+            archive=self.source(build.archive),
+            command=build.command,
+            python=build.python,
+        )
+
+    def code(self, run: RunState, digest: str) -> BlobSource | None:
+        """Describe a code bundle."""
+        ref = run.submission.code.get(digest)
+        return None if ref is None else self.source(ref)
+
+    def build(self, run: RunState, state: JobState, place: Assignment, rank: int) -> JobOrder:
+        """Build the order for one rank of a job's current attempt."""
+        job = state.job
+        shape = run.nodes[place.node].shape
+        per_gpu = shape.vram_gb if shape else None
+        wanted = job.resources.vram_gb
+        limit = wanted if place.shared else None
+        checkpoint = state.checkpoint
+        study_wide = self._scope(run.document, job) == "study"
+        return JobOrder(
+            job_id=job.id,
+            key=job.key,
+            attempt=state.attempt,
+            kind=job.kind.value,
+            entrypoint=job.entrypoint,
+            stage=job.stage,
+            task=job.task,
+            seed=job.seed,
+            seeds=split_seed(job.seed),
+            axes=job.axes,
+            params=job.params,
+            arm=job.arm,
+            mode=run.mode.value,
+            code=self.code(run, job.software.code),
+            python=run.submission.python,
+            setup=self.setup(run),
+            env=job.software.env,
+            secret_names=run.document.secrets.names,
+            inputs=self._inputs(run, job, study_wide=study_wide),
+            records=self._records(run, job, study_wide=study_wide),
+            datasets=tuple(self._data(run.document, ref) for ref in job.datasets),
+            outputs=tuple(OutputWanted(name=o.name, path=o.path) for o in job.outputs),
+            resume=None
+            if checkpoint is None
+            else ResumePoint(step=checkpoint["step"], blob=self.source(blob(checkpoint["blob"]))),
+            timeout=job.timeout,
+            checkpoint_every=job.checkpoint_every,
+            gpus=place.gpus,
+            vram_limit_gb=limit,
+            memory_fraction=limit / per_gpu if limit and per_gpu else None,
+            launcher=job.launcher,
+            ranks=self._ranks(run, state, rank),
+            deny_network=run.target.isolation == "enforced" and job.resources.nodes == 1,
+        )
+
+    @staticmethod
+    def _scope(document: StudyDocument, job: Job) -> str:
+        return next((s.scope for s in document.stages if s.name == job.stage), "partition")
+
+    @staticmethod
+    def _ranks(run: RunState, state: JobState, rank: int) -> RankPlan:
+        places = state.places
+        address = run.nodes[places[0].node].hardware.get("address", "127.0.0.1")
+        return RankPlan(
+            node_rank=rank,
+            nodes=len(places),
+            processes_per_node=max(1, len(places[rank].gpus)),
+            address=address,
+            port=29500 + (int(state.job.id[:6], 16) + state.attempt) % 2000,
+        )
+
+    def _inputs(self, run: RunState, job: Job, *, study_wide: bool) -> tuple[InputFile, ...]:
+        found = []
+        for parent in job.parents:
+            source = run.jobs[parent.job_id]
+            paths = {out.name: out.path for out in source.job.outputs}
+            for name in parent.outputs:
+                ref = blob((source.result or {})["outputs"][name])
+                found.append(
+                    InputFile(
+                        task=parent.key if study_wide else parent.task,
+                        output=name,
+                        filename=PurePosixPath(paths[name]).name,
+                        blob=self.source(ref),
+                    )
+                )
+        return tuple(found)
+
+    def _records(self, run: RunState, job: Job, *, study_wide: bool) -> dict[str, Any]:
+        records: dict[str, Any] = {}
+        for parent in job.parents:
+            result: Mapping[str, Any] = run.jobs[parent.job_id].result or {}
+            data = json.loads(self._blobs.read(result["record"]["sha256"]))
+            records[parent.key if study_wide else parent.task] = data
+        return records
+
+    def _data(self, document: StudyDocument, ref: DataRef) -> DataFile:
+        dataset = document.dataset(ref.name)
+        path = {
+            DataPart.WHOLE: dataset.path,
+            DataPart.INPUTS: dataset.inputs,
+            DataPart.LABELS: dataset.labels,
+        }[ref.part]
+        stored = BlobRef(sha256=ref.sha256, size=ref.size)
+        key = None
+        if ref.sealed:
+            sealed = self._sealed.encrypted(ref.sha256)
+            if sealed is None:
+                raise ValueError(f"dataset {ref.name!r} was never sealed here")
+            stored, key = sealed, self._sealed.key(ref.sha256)
+        return DataFile(
+            alias=ref.alias,
+            filename=PurePosixPath(path or ref.name).name,
+            blob=self.source(stored),
+            plain_sha256=ref.sha256,
+            key=key,
+        )

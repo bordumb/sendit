@@ -97,12 +97,13 @@ class LocalProvider:
             _remove(folder)
 
     def list_owned(self, prefix: str) -> list[NodeReport]:
-        """List machine folders with this prefix."""
-        return [
+        """List machines that are still running, whoever started them."""
+        found = [
             self._report(path.name)
             for path in sorted(self._root.iterdir())
             if path.is_dir() and path.name.startswith(prefix)
         ]
+        return [report for report in found if report.state is not NodeState.GONE]
 
 
 def _text_options(value: Any) -> dict[str, str]:
@@ -110,8 +111,11 @@ def _text_options(value: Any) -> dict[str, str]:
 
 
 def _remove(folder: Path) -> None:
+    # Renaming first makes the machine disappear at once instead of file by file.
+    doomed = folder.with_name(f".removing-{folder.name}-{time.time_ns()}")
+    folder.rename(doomed)
     for _ in range(5):
-        shutil.rmtree(folder, ignore_errors=True)
-        if not folder.exists():
+        shutil.rmtree(doomed, ignore_errors=True)
+        if not doomed.exists():
             return
         time.sleep(0.1)

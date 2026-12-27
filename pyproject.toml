@@ -77,6 +77,8 @@ forbidden = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests", "tests/drills"]
+addopts = "--import-mode=importlib"
 
 [tool.ruff]
 line-length = 100

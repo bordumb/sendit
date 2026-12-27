@@ -107,6 +107,11 @@ class NodeLink(Protocol):
         ...
 
     @property
+    def replaced(self) -> bool:
+        """Whether the agent now answers to a newer coordinator."""
+        ...
+
+    @property
     def lease_left(self) -> float:
         """Seconds left on the agent's own clock."""
         ...

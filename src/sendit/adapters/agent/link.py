@@ -41,6 +41,7 @@ class CommandLink:
         self._events: deque[AgentEvent] = deque()
         self._next = 0
         self._ended = False
+        self.replaced = False
         self._errors: deque[bytes] = deque(maxlen=20)
         self.last_heard = time.monotonic()
         self.lease_left = 0.0
@@ -63,15 +64,14 @@ class CommandLink:
         return self._ended
 
     def _collect(self, stream: IO[bytes]) -> None:
-        for line in stream:
-            self._errors.append(line)
+        with stream:
+            for line in stream:
+                self._errors.append(line)
 
     def _listen(self, stream: IO[bytes]) -> None:
-        try:
+        with stream, contextlib.suppress(ValueError):
             for line in stream:
                 self._receive(json.loads(line))
-        except ValueError:
-            pass
         with self._state:
             self._ended = True
             self._state.notify_all()
@@ -83,6 +83,8 @@ class CommandLink:
                 self._replies[message["reply"]] = message
             elif "seq" in message:
                 self._events.append(AgentEvent.model_validate(message))
+            elif "replaced" in message:
+                self.replaced = True
             elif "heartbeat" in message:
                 self.lease_left = message["lease_left"]
             self._state.notify_all()
@@ -128,10 +130,10 @@ class CommandLink:
         self._ended = True
         self._process.kill()
         self._process.wait()
-        for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
-            if stream is not None:
-                with contextlib.suppress(OSError):
-                    stream.close()
+        # The two reader threads close their own streams once they reach the end.
+        if self._process.stdin is not None:
+            with contextlib.suppress(OSError):
+                self._process.stdin.close()
 
 
 class CommandLinks:
