@@ -79,6 +79,8 @@ class NodeInfo:
     reason: str = ""
     reference: str = ""
     hardware: dict[str, Any] = field(default_factory=dict)
+    gpus: int = 0
+    no_stock: bool = False
 
     @property
     def usable(self) -> bool:
@@ -141,9 +143,9 @@ class RunState:
         """Machines that still cost money."""
         return [n for n in self.nodes.values() if n.status is not NodeStatus.RELEASED]
 
-    def replacements_used(self) -> int:
-        """How many machines were requested beyond the target's count."""
-        return max(0, len(self.nodes) - self.target.nodes)
+    def requested(self) -> int:
+        """How much was really rented over the whole run, in the target's own unit."""
+        return sum(self.target.weight(n.gpus) for n in self.nodes.values() if not n.no_stock)
 
     @classmethod
     def begin(cls, entry: Entry) -> RunState:
@@ -233,7 +235,7 @@ def _job_cancelled(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
 
 def _node_requested(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     for name in data["names"]:
-        run.nodes[name] = NodeInfo(name, entry.time, data["hourly_usd"])
+        run.nodes[name] = NodeInfo(name, entry.time, data["hourly_usd"], gpus=data["gpus"])
     run.lease_ends = data["lease_ends"]
 
 
@@ -252,6 +254,8 @@ def _node_retired(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     if node.status is not NodeStatus.RELEASED:
         node.status = NodeStatus.RETIRED
     node.reason = data["reason"]
+    if data.get("no_stock"):
+        node.no_stock, node.hourly_usd = True, 0.0
     if entry.type is EntryType.NODE_REJECTED and data.get("preflight"):
         run.preflight_failed.append(data["reason"])
 

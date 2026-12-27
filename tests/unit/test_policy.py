@@ -116,7 +116,7 @@ def step(spent_usd, seconds_left, *, lease=LEASE, warned=False):
     return next_action(
         lease,
         spent_usd=spent_usd,
-        nodes=2,
+        hourly_usd=2.0,
         seconds_left=seconds_left,
         drain_seconds=120,
         warned=warned,

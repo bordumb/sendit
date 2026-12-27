@@ -62,7 +62,7 @@ class Bench:
         submission = build_submission(
             self.project.document(),
             self.project.root,
-            Target.model_validate({"backend": "local", **target}),
+            Target.parse({"backend": "local", **target}),
             Selection(mode=mode, **selection),
             blobs=self.blobs,
             python=(sys.executable,),

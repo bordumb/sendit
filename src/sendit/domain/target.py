@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Literal, Self
 
 from pydantic import Field, model_validator
 
-from .primitives import DomainModel, NonNegativeFloat, PluginName, PositiveFloat, Seconds
+from .primitives import (
+    DomainModel,
+    NonNegativeFloat,
+    PluginName,
+    PositiveFloat,
+    Seconds,
+    tuples,
+)
+from .shapes import default_shapes, parse_shape
 
 GPU_MEMORY_GB: dict[str, float] = {
     "T4": 16,
@@ -58,11 +67,20 @@ class Lease(DomainModel):
     length: Seconds = Field(ge=60)
     renew: bool = False
     max_budget_usd: PositiveFloat
-    max_hourly_usd_per_node: NonNegativeFloat
+    max_hourly_usd_per_node: NonNegativeFloat | None = None
+    max_hourly_usd_per_gpu: NonNegativeFloat | None = None
 
-    def period_usd(self, nodes: int) -> float:
-        """Return the highest cost of one lease period."""
-        return nodes * self.max_hourly_usd_per_node * self.length / 3600
+    @model_validator(mode="after")
+    def _one_price(self) -> Self:
+        if (self.max_hourly_usd_per_node is None) == (self.max_hourly_usd_per_gpu is None):
+            raise ValueError("set either max_hourly_usd_per_node or max_hourly_usd_per_gpu")
+        return self
+
+    def hourly(self, gpus: int) -> float:
+        """Return the highest hourly price allowed for a machine with this many GPUs."""
+        if self.max_hourly_usd_per_node is not None:
+            return self.max_hourly_usd_per_node
+        return (self.max_hourly_usd_per_gpu or 0.0) * gpus
 
 
 class Target(DomainModel):
@@ -72,6 +90,9 @@ class Target(DomainModel):
     infra: str | None = None
     region: str | None = None
     nodes: int = Field(default=1, ge=1, le=1000)
+    total_gpus: int | None = Field(default=None, ge=1, le=8000)
+    shapes: tuple[str, ...] = ()
+    wait_for_stock: Seconds = 1800
     spot: bool = False
     retries: int = Field(default=1, ge=0, le=20)
     max_replacements: int | None = Field(default=None, ge=0)
@@ -80,15 +101,72 @@ class Target(DomainModel):
     isolation: Literal["declared", "enforced"] = "declared"
     options: dict[str, Any] = Field(default_factory=dict)
 
+    @classmethod
+    def parse(cls, raw: Mapping[str, Any]) -> Target:
+        """Parse plain TOML or JSON data."""
+        return cls.model_validate(tuples(raw))
+
+    @property
+    def count(self) -> int:
+        """How much to rent: GPUs when `total_gpus` is set, otherwise machines."""
+        return self.total_gpus or self.nodes
+
     @property
     def replacements(self) -> int:
-        """How many extra machines may be requested."""
-        return 2 * self.nodes if self.max_replacements is None else self.max_replacements
+        """How many extra machines (or GPUs, with `total_gpus`) may be requested."""
+        return 2 * self.count if self.max_replacements is None else self.max_replacements
+
+    @property
+    def sizes(self) -> tuple[int, ...]:
+        """GPUs per machine, in the order to try."""
+        if self.total_gpus is None:
+            return (self.node.gpus,)
+        shapes = self.shapes or default_shapes(self.total_gpus)
+        return tuple(dict.fromkeys(parse_shape(shape)[1] for shape in shapes))
+
+    def weight(self, gpus: int) -> int:
+        """How much one machine with this many GPUs adds to `count`."""
+        return gpus if self.total_gpus else 1
+
+    def sized(self, machines: int, gpus: int) -> Target:
+        """Return the plain request a provider sees: some machines of one exact size."""
+        if self.total_gpus is None:
+            return self.model_copy(update={"nodes": machines})
+        lease = self.lease
+        if lease is not None:
+            price = {"max_hourly_usd_per_node": lease.hourly(gpus), "max_hourly_usd_per_gpu": None}
+            lease = lease.model_copy(update=price)
+        node = self.node.model_copy(update={"gpus": gpus})
+        changes = {"nodes": machines, "node": node, "lease": lease, "total_gpus": None}
+        return self.model_copy(update={**changes, "shapes": ()})
+
+    @model_validator(mode="after")
+    def _one_way_to_size(self) -> Self:
+        if self.total_gpus is None:
+            if self.shapes:
+                raise ValueError("shapes needs total_gpus")
+            return self
+        set_too = [f"node.{n}" for n in ("gpus", "cpus", "memory_gb") if getattr(self.node, n)]
+        if self.nodes != 1 or set_too:
+            names = ", ".join((["nodes"] if self.nodes != 1 else []) + set_too)
+            raise ValueError(f"total_gpus picks the machine size, so remove {names}")
+        if self.node.gpu_memory_gb is None:
+            raise ValueError("total_gpus needs node.gpu")
+        if self.lease is not None and self.lease.max_hourly_usd_per_gpu is None:
+            raise ValueError("total_gpus can rent any size, so set lease.max_hourly_usd_per_gpu")
+        for shape in self.shapes:
+            machines, gpus = parse_shape(shape)
+            if machines * gpus != self.total_gpus:
+                raise ValueError(
+                    f"shape {shape!r} has {machines * gpus} GPUs, not {self.total_gpus}"
+                )
+        return self
 
     @model_validator(mode="after")
     def _within_budget(self) -> Self:
         if self.lease is not None:
-            ceiling = self.lease.period_usd(self.nodes)
+            rate = self.lease.hourly(self.total_gpus or self.node.gpus)
+            ceiling = rate * (1 if self.total_gpus else self.nodes) * self.lease.length / 3600
             if ceiling > self.lease.max_budget_usd + 1e-9:
                 raise ValueError(
                     f"one lease can cost ${ceiling:.2f}, which is over the "

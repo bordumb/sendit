@@ -56,6 +56,15 @@ class Protections(DomainModel):
     shared_store: bool = False
 
 
+class NoStockError(RuntimeError):
+    """The provider has none of these machines right now, and created nothing for them."""
+
+    def __init__(self, names: Sequence[str], detail: str = "") -> None:
+        """Say which of the requested machines were not created."""
+        super().__init__(detail or "out of stock")
+        self.names = tuple(names)
+
+
 class AllocationPort(Protocol):
     """Gets machines with an agent running on them. Clouds and queues look the same."""
 
@@ -64,7 +73,13 @@ class AllocationPort(Protocol):
         ...
 
     def request(self, request: NodeRequest) -> None:
-        """Ask for machines and return without waiting. Repeating a name is harmless."""
+        """Ask for machines and return without waiting. Repeating a name is harmless.
+
+        The target always names one exact machine size.
+
+        Raises:
+            NoStockError: Names the machines that could not be created. Others were.
+        """
         ...
 
     def describe(self, names: Sequence[str]) -> dict[str, NodeReport]:

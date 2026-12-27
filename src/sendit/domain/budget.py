@@ -39,17 +39,16 @@ class BudgetAction(StrEnum):
     DRAIN = "drain"
 
 
-def can_afford(lease: Lease, spent_usd: float, nodes: int, seconds: float) -> bool:
-    """Whether running `nodes` machines for `seconds` more stays within budget."""
-    extra = nodes * lease.max_hourly_usd_per_node * seconds / 3600
-    return spent_usd + extra <= lease.max_budget_usd + 1e-9
+def can_afford(lease: Lease, spent_usd: float, hourly_usd: float, seconds: float) -> bool:
+    """Whether paying `hourly_usd` for `seconds` more stays within budget."""
+    return spent_usd + hourly_usd * seconds / 3600 <= lease.max_budget_usd + 1e-9
 
 
 def next_action(
     lease: Lease,
     *,
     spent_usd: float,
-    nodes: int,
+    hourly_usd: float,
     seconds_left: float,
     drain_seconds: float,
     warned: bool,
@@ -59,10 +58,10 @@ def next_action(
     Jobs are drained early enough to save a checkpoint before either the lease or the
     money runs out.
     """
-    if not can_afford(lease, spent_usd, nodes, drain_seconds):
+    if not can_afford(lease, spent_usd, hourly_usd, drain_seconds):
         return BudgetAction.DRAIN
     if seconds_left <= max(drain_seconds, lease.length * 0.2):
-        if lease.renew and can_afford(lease, spent_usd, nodes, seconds_left + lease.length):
+        if lease.renew and can_afford(lease, spent_usd, hourly_usd, seconds_left + lease.length):
             return BudgetAction.RENEW
         if seconds_left <= drain_seconds:
             return BudgetAction.DRAIN

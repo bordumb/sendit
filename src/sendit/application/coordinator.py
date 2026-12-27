@@ -16,7 +16,8 @@ from ..domain.failure import Attempt, Decision, FailureKind, decide
 from ..domain.jobs import Commit, Job, Plan
 from ..domain.ledger import SYSTEM, Actor, EntryType
 from ..domain.placement import NodeShape, Running, load_of, place
-from ..domain.primitives import plain
+from ..domain.primitives import format_duration, plain
+from ..domain.shapes import options
 from ..domain.study import Mode, Resources
 from ..domain.target import Lease, Target
 from ..domain.wire import AgentEvent, AgentHello, Preparation
@@ -27,6 +28,7 @@ from ..ports.nodes import (
     NodeReport,
     NodeRequest,
     NodeState,
+    NoStockError,
 )
 from ..ports.secrets import SealedDataPort, SecretVault
 from ..ports.storage import BlobStorePort
@@ -66,6 +68,7 @@ class Settings:
     dead_after: float = 45.0
     start_timeout: float = 1800.0
     release_every: float = 15.0
+    stock_retry: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -129,13 +132,19 @@ class RunKeeper:
         self._releasing: dict[str, float] = {}
         self._release_done: dict[str, float] = {}
         self._resent: set[str] = set()
+        self._sold_out: dict[int, tuple[float, float]] = {}
+        self._dry_since: float | None = None
+        self._no_more_coming = False
         self._order = {job_id: index for index, job_id in enumerate(run.jobs)}
         self._deadline_cost = self._chain_lengths()
         self._note = ""
         # Requests whose fate is unknown after a restart are repeated under the same names.
-        names = [n.name for n in run.nodes.values() if n.status is NodeStatus.REQUESTED]
-        if names:
-            self._ask(tuple(names))
+        again: dict[int, list[str]] = {}
+        for node in run.nodes.values():
+            if node.status is NodeStatus.REQUESTED:
+                again.setdefault(node.gpus, []).append(node.name)
+        for gpus, names in again.items():
+            self._ask(tuple(names), gpus)
 
     # Recording
 
@@ -184,8 +193,8 @@ class RunKeeper:
 
     # Machines
 
-    def _ask(self, names: tuple[str, ...]) -> None:
-        target = self.run.target
+    def _ask(self, names: tuple[str, ...], gpus: int) -> None:
+        target = self.run.target.sized(len(names), gpus)
         left = (self.run.lease_ends or 0) - self._tools.clock()
         request = NodeRequest(
             names=names,
@@ -202,9 +211,14 @@ class RunKeeper:
             if not future.done():
                 continue
             del self._asking[names]
-            if error := future.exception():
+            error = future.exception()
+            if isinstance(error, NoStockError):
+                self._nothing_in_stock(error)
+            elif error is not None:
                 for name in names:
                     self._retire(EntryType.NODE_REJECTED, name, f"could not start: {error}")
+            else:
+                self._dry_since = None
         if self._describing is not None and self._describing.done():
             future, self._describing = self._describing, None
             if error := future.exception():
@@ -217,6 +231,17 @@ class RunKeeper:
         if live and self._describing is None and time.monotonic() - self._described_at >= pause:
             self._described_at = self._describe_began = time.monotonic()
             self._describing = self._pool.submit(self._provider.describe, live)
+
+    def _nothing_in_stock(self, error: NoStockError) -> None:
+        now = time.monotonic()
+        self._dry_since = self._dry_since or now
+        for name in error.names:
+            gpus = self.run.nodes[name].gpus
+            self._retire(EntryType.NODE_REJECTED, name, f"out of stock: {error}", no_stock=True)
+            until, pause = self._sold_out.get(gpus, (0.0, 0.0))
+            if until <= now:
+                pause = min(300.0, max(self._settings.stock_retry, pause * 2))
+                self._sold_out[gpus] = (now + pause, pause)
 
     def _take_reports(self, reports: Mapping[str, NodeReport], now: float) -> None:
         asking = {name for names in self._asking for name in names}
@@ -248,10 +273,9 @@ class RunKeeper:
             return
         lease = self._lease()
         price = report.hourly_usd
-        if lease and price is not None and price > lease.max_hourly_usd_per_node + 1e-9:
-            text = (
-                f"costs ${price:.2f} an hour, over the ${lease.max_hourly_usd_per_node:.2f} limit"
-            )
+        limit = lease.hourly(node.gpus) if lease else 0.0
+        if lease and price is not None and price > limit + 1e-9:
+            text = f"costs ${price:.2f} an hour, over the ${limit:.2f} limit"
             self._retire(EntryType.NODE_REJECTED, node.name, text)
             return
         self._sessions[node.name] = NodeSession(
@@ -293,7 +317,7 @@ class RunKeeper:
                     if spot.node == node.name and state.status is JobStatus.RUNNING:
                         self._send(state, rank)
             return
-        if problem := self._unfit(hello):
+        if problem := self._unfit(node, hello):
             self._retire(EntryType.NODE_REJECTED, node.name, problem)
             return
         self._checking.add(node.name)
@@ -312,10 +336,10 @@ class RunKeeper:
         needs = [b.sha256 for b in (source, setup.archive if setup else None) if b and not b.link]
         session.do("prepare", plan.model_dump(mode="json"), tuple(needs))
 
-    def _unfit(self, hello: AgentHello) -> str:
-        wanted, found = self.run.target.node, hello.hardware
-        if len(found.gpus) < wanted.gpus:
-            return f"asked for {wanted.gpus} GPUs and found {len(found.gpus)}"
+    def _unfit(self, node: NodeInfo, hello: AgentHello) -> str:
+        found = hello.hardware
+        if len(found.gpus) < node.gpus:
+            return f"asked for {node.gpus} GPUs and found {len(found.gpus)}"
         if self.run.target.isolation == "enforced" and not found.network_block:
             return "this machine cannot cut jobs off from the network"
         return ""
@@ -342,7 +366,7 @@ class RunKeeper:
             lease = self._lease()
             hardware = session.hello.hardware.model_dump(mode="json")
             hardware["address"] = report.address
-            ceiling = lease.max_hourly_usd_per_node if lease else 0.0
+            ceiling = lease.hourly(node.gpus) if lease else 0.0
             self.record(
                 EntryType.NODE_READY,
                 {
@@ -358,7 +382,8 @@ class RunKeeper:
         kind = event.data.get("kind")
         self._retire(EntryType.NODE_REJECTED, name, text, preflight=kind == "preflight")
         failed = len(self.run.preflight_failed)
-        if not self.run.preflight_passed and failed >= min(2, self.run.target.nodes):
+        tried = sum(not n.no_stock for n in self.run.nodes.values())
+        if not self.run.preflight_passed and failed >= min(2, tried):
             reason = f"the self-test failed on every machine tried: {text}"
             self.record(EntryType.CANCEL_REQUESTED, {"jobs": [], "reason": reason})
 
@@ -397,48 +422,105 @@ class RunKeeper:
         self._ending = {key: item for key, item in self._ending.items() if key[0] != name}
 
     def _grow(self, now: float) -> None:
+        """Rent what is still missing, in whichever allowed size is in stock."""
+        target = self.run.target
         active = [n for n in self.run.live_nodes() if n.status is not NodeStatus.RETIRED]
-        waiting = [s for s in self.run.jobs.values() if not s.status.final]
-        widest = max((s.job.resources.nodes for s in waiting), default=0)
-        wanted = min(self.run.target.nodes, max(widest, len(waiting)))
-        missing = wanted - len(active)
+        have = sum(target.weight(n.gpus) for n in active)
+        requested = self.run.requested()
+        missing = self._wanted() - have
+        self._no_more_coming = missing <= 0
         if missing <= 0:
             return
-        first = not self.run.nodes
-        if not first:
-            allowed = self.run.target.replacements - self.run.replacements_used()
-            unused = self.run.target.nodes - len(self.run.nodes)
-            missing = min(missing, allowed if unused <= 0 else unused + allowed)
+        room = target.count + target.replacements - requested
+        missing = min(missing, room)
         if missing <= 0:
+            self._no_more_coming = True
             if not active:
                 self._give_up("no machines are left and no replacements are allowed")
             return
-        lease, ends = self._lease(), self.run.lease_ends
+        now_m = time.monotonic()
+        sold_out = {size for size, (until, _) in self._sold_out.items() if until > now_m}
+        choices = self._choices(missing, min(room, target.count - have), sold_out)
+        if not choices:
+            self._wait_for_stock(active)
+            return
+        lease = self._lease()
+        ends = self.run.lease_ends
         if lease is None:
-            rate, ends = 0.0, now + _FREE_LEASE_SECONDS
-        else:
-            rate = lease.max_hourly_usd_per_node
-            ends = now + lease.length if ends is None else ends
-            committed = self.run.spent(now) + sum(
-                max(0.0, ends - now) * n.hourly_usd / 3600 for n in self.run.live_nodes()
-            )
-            while missing > 0 and not can_afford(lease, committed, missing, ends - now):
-                missing -= 1
-            if missing == 0:
-                if not active:
-                    self._give_up("another machine would not fit the budget")
+            ends = now + _FREE_LEASE_SECONDS
+        elif ends is None or requested == 0:
+            # Waiting for stock costs nothing, so the clock starts with the first real machine.
+            ends = now + lease.length
+        for count, size in choices:
+            count = self._affordable(lease, count, size, ends, now)
+            if count:
+                self._rent(count, size, ends, replacement=requested >= target.count)
                 return
+        self._no_more_coming = True
+        if not active:
+            self._give_up("another machine would not fit the budget")
+
+    def _wanted(self) -> int:
+        """How many machines (or GPUs) the unfinished jobs can use, up to the target."""
+        target = self.run.target
+        waiting = [s.job.resources for s in self.run.jobs.values() if not s.status.final]
+        if target.total_gpus is None:
+            return min(target.nodes, max([len(waiting), *(need.nodes for need in waiting)]))
+        return min(target.total_gpus, sum(need.gpus * need.nodes for need in waiting))
+
+    def _choices(self, missing: int, room: int, sold_out: set[int]) -> list[tuple[int, int]]:
+        target = self.run.target
+        if target.total_gpus is None:
+            size = target.node.gpus
+            return [] if size in sold_out else [(missing, size)]
+        sizes = usable_sizes(target, [s.job.resources for s in self.run.jobs.values()])
+        return list(options(sizes, missing=missing, room=room, sold_out=sold_out))
+
+    def _affordable(
+        self, lease: Lease | None, count: int, size: int, ends: float, now: float
+    ) -> int:
+        if lease is None:
+            return count
+        left, rate = max(0.0, ends - now), lease.hourly(size)
+        committed = self.run.spent(now) + sum(
+            left * n.hourly_usd / 3600 for n in self.run.live_nodes()
+        )
+        while count and not can_afford(lease, committed, count * rate, left):
+            count -= 1
+        return count
+
+    def _rent(self, count: int, size: int, ends: float, *, replacement: bool) -> None:
+        lease = self._lease()
         start = len(self.run.nodes) + 1
         names = tuple(
-            f"sendit-{self._settings.owner}-{self.run.id}-{n}"
-            for n in range(start, start + missing)
+            f"sendit-{self._settings.owner}-{self.run.id}-{n}" for n in range(start, start + count)
         )
         # The names go in the ledger first, so a crash here can never hide a machine.
         self.record(
             EntryType.NODE_REQUESTED,
-            {"names": names, "hourly_usd": rate, "lease_ends": ends, "replacement": not first},
+            {
+                "names": names,
+                "gpus": size,
+                "hourly_usd": lease.hourly(size) if lease else 0.0,
+                "lease_ends": ends,
+                "replacement": replacement,
+            },
         )
-        self._ask(names)
+        self._ask(names, size)
+
+    def _wait_for_stock(self, active: list[NodeInfo]) -> None:
+        now, target = time.monotonic(), self.run.target
+        dry = now - (self._dry_since or now)
+        sizes = ", ".join(str(size) for size in self._sold_out)
+        what = f"{target.node.gpu or 'machines'} with {sizes} GPUs" if any(target.sizes) else ""
+        text = f"nothing in stock ({what or 'no machines'})"
+        if dry < target.wait_for_stock:
+            again = min(until for until, _ in self._sold_out.values()) - now
+            self._note = f"{text}, trying again in {max(1, round(again))}s"
+            return
+        self._no_more_coming = True
+        if not active:
+            self._give_up(f"{text} for {format_duration(target.wait_for_stock)}")
 
     def _give_up(self, reason: str) -> None:
         self.record(EntryType.BUDGET_DRAIN, {"reason": reason})
@@ -451,6 +533,9 @@ class RunKeeper:
             return lease
         return lease.model_copy(update={"max_budget_usd": cap})
 
+    def _hourly(self) -> float:
+        return sum(node.hourly_usd for node in self.run.live_nodes())
+
     def _watch_money(self, now: float) -> None:
         lease, ends = self._lease(), self.run.lease_ends
         if lease is None or ends is None or self.run.draining or self.run.settled:
@@ -458,7 +543,7 @@ class RunKeeper:
         action = next_action(
             lease,
             spent_usd=self.run.spent(now),
-            nodes=len(self.run.live_nodes()),
+            hourly_usd=self._hourly(),
             seconds_left=ends - now,
             drain_seconds=min(180.0, max(3.0, lease.length * 0.15)),
             warned=self.run.warned,
@@ -470,7 +555,7 @@ class RunKeeper:
         elif action is BudgetAction.WARN:
             self.record(EntryType.BUDGET_WARNING, {"spent_usd": self.run.spent(now)})
         elif action is BudgetAction.DRAIN:
-            tight = not can_afford(lease, self.run.spent(now), len(self.run.live_nodes()), 180)
+            tight = not can_afford(lease, self.run.spent(now), self._hourly(), 180)
             reason = "the budget is used up" if tight else "the lease is ending"
             self.record(EntryType.BUDGET_DRAIN, {"reason": reason})
             grace = min(120.0, lease.length * 0.1)
@@ -569,7 +654,7 @@ class RunKeeper:
             if places is None:
                 empty = [NodeShape() if n.shape is None else n.shape for n in nodes.values()]
                 fitting = sum(shape.fits(need) for shape in empty)
-                if fitting < need.nodes and everyone and len(nodes) >= self.run.target.nodes:
+                if fitting < need.nodes and everyone and self._no_more_coming:
                     text = f"no machine here can hold it: it needs {_words(need)}"
                     self.record(
                         EntryType.JOB_FAILED,
@@ -969,6 +1054,14 @@ class RunKeeper:
         self._release(node.name)
 
 
+def usable_sizes(target: Target, needs: Iterable[Resources]) -> tuple[int, ...]:
+    """Drop machine sizes that could not hold every job."""
+    needs = list(needs)
+    gpus = max((need.gpus for need in needs), default=0)
+    machines = max((need.nodes for need in needs), default=1)
+    return tuple(s for s in target.sizes if s >= gpus and target.count // max(1, s) >= machines)
+
+
 def _words(need: Resources) -> str:
     parts = [f"{need.cpus} CPUs"]
     if need.gpus:
@@ -1031,6 +1124,9 @@ class Coordinator:
             raise RefusedError("this target costs money, so it needs a [lease] with a budget")
         if submission.target.isolation == "enforced" and not traits.enforces_isolation:
             raise RefusedError("this target cannot block network access, so use 'declared'")
+        target, needs = submission.target, [job.resources for job in submission.plan.jobs]
+        if target.total_gpus and not usable_sizes(target, needs):
+            raise RefusedError("none of this target's shapes can hold every job in the study")
         for job in submission.plan.jobs:
             for data in job.datasets:
                 if data.sealed and submission.mode is not Mode.CONFIRM:
