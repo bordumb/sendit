@@ -19,6 +19,9 @@ BUILT_IN = {
     "local": "sendit.adapters.providers.registry:local",
     "runpod": "sendit.adapters.providers.registry:runpod",
     "ssh": "sendit.adapters.providers.registry:ssh",
+    "aws": "sendit.adapters.providers.registry:aws",
+    "slurm": "sendit.adapters.providers.registry:slurm",
+    "kubernetes": "sendit.adapters.providers.registry:kubernetes",
 }
 
 
@@ -104,10 +107,37 @@ def ssh(context: Context) -> AllocationPort:
     """Machines the person already owns."""
     from .ssh import SshProvider
 
+    return SshProvider(_login(context), context.folder, **context.options)
+
+
+def _login(context: Context) -> str | None:
     credential = context.credential
     if credential and credential.partition(":")[0] in ("env", "keychain", "command"):
         # The value is the private key itself, as `coordinator up` carries it.
         identity = context.folder / "identity"
         write_atomic(identity, context.secret("").strip().encode() + b"\n", mode=0o600)
         credential = f"file:{identity}"
-    return SshProvider(credential, context.folder, **context.options)
+    return credential
+
+
+def aws(context: Context) -> AllocationPort:
+    """Machines on Amazon EC2."""
+    from ..aws.keys import key_source
+    from .aws import AwsProvider
+
+    keys = key_source(context.secret("ambient"))
+    return AwsProvider(keys, context.folder, region=context.region, **context.options)
+
+
+def slurm(context: Context) -> AllocationPort:
+    """Jobs in a Slurm queue."""
+    from .slurm import SlurmProvider
+
+    return SlurmProvider(_login(context), context.folder, **context.options)
+
+
+def kubernetes(context: Context) -> AllocationPort:
+    """Pods in a Kubernetes cluster."""
+    from .kubernetes import KubernetesProvider
+
+    return KubernetesProvider(context.folder, **context.options)

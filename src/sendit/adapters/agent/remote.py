@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 import shlex
@@ -30,9 +31,15 @@ class Reach:
 
     words: tuple[str, ...]
     prelude: str = ""
+    encoded: bool = False
+    via: str = ""
 
     def command(self, script: str) -> tuple[str, ...]:
         """Return the full command line for a shell script on the machine."""
+        if self.encoded:
+            # For tools that split the command themselves: no quote inside a quote to trip over.
+            text = base64.b64encode((self.prelude + script).encode()).decode()
+            return (*self.words, f"{self.via}bash -c 'eval \"$(echo {text} | base64 -d)\"'")
         if self.prelude:
             script = f"bash -c {shlex.quote(self.prelude + script)}"
         return (*self.words, script)

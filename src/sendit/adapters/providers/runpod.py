@@ -31,6 +31,7 @@ from ...ports.nodes import (
 from ..agent.remote import AgentStart, Installer, Reach, make_key, ssh_reach
 from ..http import ApiError, JsonApi
 from ..secrets import CredentialError
+from .common import hard_stop_seconds
 
 ENDPOINT = "https://api.runpod.io/v2"
 IMAGE = "runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404"
@@ -79,17 +80,6 @@ class RunpodOptions(DomainModel):
     min_cpus_per_gpu: int | None = Field(default=None, ge=1)
     min_memory_gb_per_gpu: int | None = Field(default=None, ge=1)
     private_network: bool = False
-
-
-def hard_stop_seconds(target: Target, lease_seconds: float) -> float:
-    """Return the latest moment a machine may still exist, renewals included."""
-    lease = target.lease
-    if lease is None:
-        return lease_seconds
-    rate = lease.hourly(target.node.gpus)
-    if not lease.renew or not rate:
-        return lease_seconds + 300
-    return max(lease_seconds, lease.max_budget_usd / rate * 3600) + 300
 
 
 class RunpodProvider:
