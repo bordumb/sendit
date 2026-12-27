@@ -18,7 +18,7 @@ from ..domain.budget import BudgetAction, can_afford, next_action
 from ..domain.failure import Attempt, Decision, FailureKind, decide
 from ..domain.jobs import BlobKind, Commit, Job, Plan
 from ..domain.ledger import SYSTEM, Actor, EntryType
-from ..domain.placement import NodeShape, Running, load_of, place
+from ..domain.placement import Assignment, NodeLoad, NodeShape, Running, load_of, place
 from ..domain.primitives import canonical_digest, format_duration, plain
 from ..domain.shapes import options
 from ..domain.study import Mode, Resources
@@ -359,24 +359,27 @@ class RunKeeper:
             reports.update(self._local_provider.describe(local_names))
         return reports
 
+    def _handle_request_error(self, names: tuple[str, ...], error: BaseException) -> None:
+        """Retire requested nodes and record stock shortages after a failed node request."""
+        if isinstance(error, NotCreatedError):
+            for name, reason in error.refused.items():
+                self._retire(EntryType.NODE_REJECTED, name, f"could not start: {reason}")
+            if error.sold_out:
+                self._nothing_in_stock(error.sold_out)
+            return
+        for name in names:
+            node = self.run.nodes.get(name)
+            if node is not None and node.local:
+                self._disable_local_offload(f"could not start local worker: {error}")
+            self._retire(EntryType.NODE_REJECTED, name, f"could not start: {error}")
+
     def _check_provider(self, now: float) -> None:
         for names, future in list(self._asking.items()):
             if not future.done():
                 continue
             del self._asking[names]
-            error = future.exception()
-            if isinstance(error, NotCreatedError):
-                for name, reason in error.refused.items():
-                    text = f"could not start: {reason}"
-                    self._retire(EntryType.NODE_REJECTED, name, text)
-                if error.sold_out:
-                    self._nothing_in_stock(error.sold_out)
-            elif error is not None:
-                for name in names:
-                    node = self.run.nodes.get(name)
-                    if node is not None and node.local:
-                        self._disable_local_offload(f"could not start local worker: {error}")
-                    self._retire(EntryType.NODE_REJECTED, name, f"could not start: {error}")
+            if (error := future.exception()) is not None:
+                self._handle_request_error(names, error)
             else:
                 self._dry_since = None
         if self._describing is not None and self._describing.done():
@@ -477,6 +480,13 @@ class RunKeeper:
             elif not node.usable and now - node.requested_at > self._settings.start_timeout:
                 self._retire(EntryType.NODE_REJECTED, node.name, "it took too long to start")
 
+    def _resend_running_orders(self, node_name: str) -> None:
+        """Repeat running job orders for a reconnected node; agents ignore duplicates."""
+        for state in self.run.jobs.values():
+            for rank, spot in enumerate(state.places):
+                if spot.node == node_name and state.status is JobStatus.RUNNING:
+                    self._send(state, rank)
+
     def _welcome(self, node: NodeInfo, session: NodeSession, hello: AgentHello) -> None:
         self._connected_at.setdefault(node.name, self._tools.clock())
         if not node.local and self.run.target.lease is not None and self.run.lease_ends is not None:
@@ -488,11 +498,7 @@ class RunKeeper:
             if self._resumed and len(known) < len(names) and not node.usable:
                 self._lacking.add(node.name)
         if node.usable:
-            # After a restart, repeat orders that may never have arrived. Agents ignore repeats.
-            for state in self.run.jobs.values():
-                for rank, spot in enumerate(state.places):
-                    if spot.node == node.name and state.status is JobStatus.RUNNING:
-                        self._send(state, rank)
+            self._resend_running_orders(node.name)
             return
         if problem := self._unfit(node, hello):
             if node.local:
@@ -1026,31 +1032,42 @@ class RunKeeper:
                     # Hold everything else back, or small jobs would keep it waiting forever.
                     return
                 continue
-            attempt = state.attempt + 1
+            self._start_placed_job(state, places, nodes, loads, local_loads)
+
+    def _start_placed_job(
+        self,
+        state: JobState,
+        places: tuple[Assignment, ...],
+        nodes: Mapping[str, NodeInfo],
+        loads: dict[str, NodeLoad],
+        local_loads: dict[str, NodeLoad],
+    ) -> None:
+        """Record a placed attempt, dispatch orders to its nodes, and refresh node loads."""
+        attempt = state.attempt + 1
+        self.record(
+            EntryType.ATTEMPT_STARTED,
+            {
+                "job_id": state.job.id,
+                "attempt": attempt,
+                "places": [p.model_dump(mode="json") for p in places],
+                "resumed_from": state.checkpoint["step"] if state.checkpoint else None,
+                "gpu_model": (nodes[places[0].node].shape or NodeShape()).gpu_model,
+            },
+        )
+        if state.job.datasets:
+            read = [d.model_dump(mode="json") for d in state.job.datasets]
             self.record(
-                EntryType.ATTEMPT_STARTED,
-                {
-                    "job_id": state.job.id,
-                    "attempt": attempt,
-                    "places": [p.model_dump(mode="json") for p in places],
-                    "resumed_from": state.checkpoint["step"] if state.checkpoint else None,
-                    "gpu_model": (nodes[places[0].node].shape or NodeShape()).gpu_model,
-                },
+                EntryType.DATA_READ,
+                {"job_id": state.job.id, "attempt": attempt, "datasets": read},
             )
-            if state.job.datasets:
-                read = [d.model_dump(mode="json") for d in state.job.datasets]
-                self.record(
-                    EntryType.DATA_READ,
-                    {"job_id": state.job.id, "attempt": attempt, "datasets": read},
-                )
-            for rank in range(len(places)):
-                self._send(state, rank)
-            running = self._running()
-            for spot in places:
-                shape = nodes[spot.node].shape or NodeShape()
-                loads[spot.node] = load_of(spot.node, shape, running)
-                if spot.node in local_loads:
-                    local_loads[spot.node] = loads[spot.node]
+        for rank in range(len(places)):
+            self._send(state, rank)
+        running = self._running()
+        for spot in places:
+            shape = nodes[spot.node].shape or NodeShape()
+            loads[spot.node] = load_of(spot.node, shape, running)
+            if spot.node in local_loads:
+                local_loads[spot.node] = loads[spot.node]
 
     def _pair_models(self, job: Job, nodes: Mapping[str, NodeInfo]) -> set[str] | None:
         """Keep every arm of a seed on one GPU model, while such a machine exists."""
@@ -1373,28 +1390,32 @@ class RunKeeper:
         else:
             self.record(EntryType.JOB_FAILED, {**facts, "reason": decision.reason, **extra})
 
+    def _build_commit_provenance(self, state: JobState, event_time: float) -> dict[str, Any]:
+        """Build the run, study, timestamp, and hardware provenance for a saved commit."""
+        provenance: dict[str, Any] = {
+            "run": self.run.id,
+            "study": self.run.document.study.name,
+            "time": event_time,
+        }
+        if state.places:
+            node = self.run.nodes.get(state.places[0].node)
+            if node and node.hardware:
+                provenance["hardware"] = hardware_record(
+                    node.hardware, self.run.document.environment.image
+                )
+        return provenance
+
     def _save(self, event: AgentEvent) -> dict[str, Any]:
         """Check and commit a result. Runs on the machine's own thread."""
         state = self.run.jobs.get(event.job_id or "")
         if state is None:
             return {"error": "unknown job", "kind": FailureKind.INVALID_OUTPUT.value}
-        parents = []
-        for parent in state.job.parents:
-            result = self.run.jobs[parent.job_id].result
-            if result is not None:
-                parents.append((parent.job_id, result["commit"]))
-        hw_info: dict[str, Any] | None = None
-        if state.places:
-            node = self.run.nodes.get(state.places[0].node)
-            if node and node.hardware:
-                hw_info = hardware_record(node.hardware, self.run.document.environment.image)
-        provenance: dict[str, Any] = {
-            "run": self.run.id,
-            "study": self.run.document.study.name,
-            "time": event.time,
-        }
-        if hw_info is not None:
-            provenance["hardware"] = hw_info
+        parents = tuple(
+            (parent.job_id, result["commit"])
+            for parent in state.job.parents
+            if (result := self.run.jobs[parent.job_id].result) is not None
+        )
+        provenance = self._build_commit_provenance(state, event.time)
         try:
             commit = Commit(
                 job_id=state.job.id,
@@ -1402,7 +1423,7 @@ class RunKeeper:
                 attempt=event.attempt or 1,
                 record=blob(event.data["record"]),
                 outputs={name: blob(item) for name, item in event.data["outputs"].items()},
-                parents=tuple(parents),
+                parents=parents,
                 provenance=provenance,
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -1472,6 +1493,28 @@ class RunKeeper:
         else:
             data = event.data
         places = state.places
+        if outcome["outcome"] == CommitOutcome.DIFFERENT.value:
+            self.record(
+                EntryType.NONDETERMINISM,
+                {"job_id": state.job.id, "kept": outcome["commit"], "other": outcome["other"]},
+            )
+        done_payload = self._build_done_payload(state, event.attempt, places, data, outcome)
+        self.record(EntryType.JOB_DONE, done_payload)
+        # Only now is it safe to delete the job's folder.
+        for spot in places:
+            if spot.node in self._sessions:
+                done = {"job_id": state.job.id, "attempt": event.attempt}
+                self._sessions[spot.node].do("release", done)
+
+    def _build_done_payload(
+        self,
+        state: JobState,
+        attempt: int | None,
+        places: tuple[Assignment, ...],
+        data: Mapping[str, Any],
+        outcome: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Assemble the `JOB_DONE` ledger entry payload from a completed job's data and commit."""
         node_info = self.run.nodes[places[0].node]
         shape = node_info.shape
         hw_info = (
@@ -1479,14 +1522,9 @@ class RunKeeper:
             if node_info.hardware
             else None
         )
-        if outcome["outcome"] == CommitOutcome.DIFFERENT.value:
-            self.record(
-                EntryType.NONDETERMINISM,
-                {"job_id": state.job.id, "kept": outcome["commit"], "other": outcome["other"]},
-            )
         done_payload: dict[str, Any] = {
             "job_id": state.job.id,
-            "attempt": event.attempt,
+            "attempt": attempt,
             "commit": outcome["commit"],
             "record": blob(data["record"]).model_dump(mode="json"),
             "outputs": {
@@ -1508,12 +1546,7 @@ class RunKeeper:
             done_payload["hardware"] = hw_info
         if outcome.get("non_finite"):
             done_payload["non_finite"] = outcome["non_finite"]
-        self.record(EntryType.JOB_DONE, done_payload)
-        # Only now is it safe to delete the job's folder.
-        for spot in places:
-            if spot.node in self._sessions:
-                done = {"job_id": state.job.id, "attempt": event.attempt}
-                self._sessions[spot.node].do("release", done)
+        return done_payload
 
     # Requests from people
 
@@ -1526,6 +1559,15 @@ class RunKeeper:
         if len(known) == len(names):
             self._lacking.clear()
 
+    def _stop_running_job(self, state: JobState) -> None:
+        """Send a stop order to every active node currently running this job."""
+        for spot in state.places:
+            if spot.node in self._sessions:
+                order = {"job_id": state.job.id, "attempt": state.attempt}
+                self._sessions[spot.node].do(
+                    "stop", {**order, "reason": "cancelled", "grace": 5}
+                )
+
     def cancel(self, job_ids: Iterable[str], reason: str, actor: Actor) -> None:
         """Stop chosen jobs, or the whole run when none are named."""
         chosen = list(job_ids)
@@ -1534,12 +1576,7 @@ class RunKeeper:
             if chosen and state.job.id not in chosen:
                 continue
             if state.status is JobStatus.RUNNING:
-                for spot in state.places:
-                    if spot.node in self._sessions:
-                        order = {"job_id": state.job.id, "attempt": state.attempt}
-                        self._sessions[spot.node].do(
-                            "stop", {**order, "reason": "cancelled", "grace": 5}
-                        )
+                self._stop_running_job(state)
             elif state.status is JobStatus.WAITING:
                 self.record(EntryType.JOB_CANCELLED, {"job_id": state.job.id, "reason": reason})
 
