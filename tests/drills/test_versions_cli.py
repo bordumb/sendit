@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from fakes.aws import stop_agent
 
+from sendit.adapters import connect
 from sendit.adapters.cli.app import run
 from sendit.adapters.home import Home
 
@@ -183,7 +184,9 @@ def test_compare_frozen_version_test_touches_and_lineage_inheritance(repo: Path,
     assert by_study["00002_slot-cmp-next"]["test_touches"]["total"] == 1
     assert "1 (0+1)" in (repo / "experiments/INDEX.md").read_text()
 
+
 def test_pipeline_smoke_gate_replay_and_profile(repo, capsys, monkeypatch):
+    monkeypatch.setattr(connect, "IDLE_SECONDS", 2)
     code, made = ask(capsys, "new", "workflow")
     assert code == 0
     monkeypatch.chdir(made["folder"])
@@ -192,8 +195,9 @@ def test_pipeline_smoke_gate_replay_and_profile(repo, capsys, monkeypatch):
     config = root / "checks.toml"
     script = root / "check.py"
     script.write_text(
-        "from pathlib import Path\nimport sys\n"
+        "from pathlib import Path\nimport sys, time\n"
         "assert any(Path(sys.argv[1]).rglob('record.json'))\n"
+        "if len(sys.argv) > 3: time.sleep(4)\n"
         "print('verified', sys.argv[2])\n"
     )
     cmd = '["python3", "check.py", "{artifacts}", "{run}"]'
@@ -205,7 +209,9 @@ def test_pipeline_smoke_gate_replay_and_profile(repo, capsys, monkeypatch):
     old = json.loads(receipt.read_text())
     assert old["phases"][-1]["status"] == "failed"
     assert set(old["runs"]) == {"practice", "smoke"}
-    config.write_text("\n".join(f"{key} = {cmd}" for key in ("verify","smoke_gate","replay","analyze","review")))
+    verify = '["python3", "check.py", "{artifacts}", "{run}", "wait for idle exit"]'
+    other_checks = ["smoke_gate", "replay", "analyze", "review"]
+    config.write_text("\n".join([f"verify = {verify}", *(f"{key} = {cmd}" for key in other_checks)]))
     code, result = ask(capsys, "pipeline", "--config", str(config))
     assert code == 0, result
     assert result["decision"] == "review gate passed"

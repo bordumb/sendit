@@ -200,6 +200,8 @@ def pipeline(
         raise NotReadyError(["smoke exceeded its allocation"])
     run = status["run"]
     inputs = export(client, journal, run)
+    # A local coordinator can stop while the offline replay runs. Reconnect on replan.
+    client.close()
     measured = smoke.advice(status)
     journal.data["sizing"] = measured
     for line in measured["advice"]:

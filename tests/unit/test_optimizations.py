@@ -304,7 +304,8 @@ def test_paid_pipeline_reservations_and_guards(project, monkeypatch, scenario):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     study = Study.load(project.study)
     client = Client()
-    client._connection = SimpleNamespace(
+    connection = SimpleNamespace(
+        close=Mock(),
         files=LocalBlobStore(project.root / "store"),
         local=False,
         hello={
@@ -313,6 +314,7 @@ def test_paid_pipeline_reservations_and_guards(project, monkeypatch, scenario):
             "targets": {"gpu": GPU.model_dump(mode="json")},
         },
     )
+    monkeypatch.setattr("sendit.adapters.client.connect", lambda settings: connection)
     statuses = {}
     submitted = []
 
