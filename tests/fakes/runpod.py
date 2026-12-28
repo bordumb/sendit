@@ -71,7 +71,9 @@ class FakeRunpod:
             do_GET = do_POST = do_DELETE = handle_any
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         self.url = f"http://127.0.0.1:{self.server.server_port}/v2"
 
     def answer(self, request, body):
@@ -125,7 +127,9 @@ class FakeRunpod:
         rows = "\n".join(f"{n}, Fake RTX 5090, 32768, 100, 0, 1.0" for n in range(count))
         smi.write_text(f'#!/bin/sh\ncase "$1" in --query-gpu*) echo "{rows}" ;; esac\n')
         smi.chmod(0o755)
-        (home / "profile").write_text(f'export SENDIT_NVIDIA_SMI="{smi}"\n')
+        (home / "profile").write_text(
+            f'export SENDIT_NVIDIA_SMI="{smi}"\nexport SENDIT_FAKE_CPUS="{max(count, 8)}"\n'
+        )
         pod = {
             "id": f"pod{number}",
             "name": body["name"],

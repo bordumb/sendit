@@ -668,9 +668,14 @@ class Client:
         *,
         job: str | None = None,
         say: Callable[[dict[str, Any]], None] = lambda line: None,
-        pause: float = 0.5,
+        pause: float | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield the run's status until it ends, passing log lines to `say`."""
+        interval = (
+            pause
+            if pause is not None
+            else (0.02 if os.environ.get("SENDIT_TEST_FAST") == "1" else 0.5)
+        )
         after = 0
         while True:
             status = self.status(run)
@@ -685,7 +690,7 @@ class Client:
             yield status
             if not status["active"]:
                 return
-            time.sleep(pause)
+            time.sleep(interval)
 
     def wait(self, run: str, timeout: float | None = None) -> dict[str, Any]:
         """Block until a run ends and return its status.

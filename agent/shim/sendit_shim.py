@@ -4,6 +4,7 @@ Standard library only, Python 3.9 and later. It talks to the agent over a local 
 so anything the experiment prints is only ever a log line.
 """
 
+import contextlib
 import errno
 import hashlib
 import importlib
@@ -110,15 +111,19 @@ def _has_non_finite(value):
     return False
 
 
+def _feed_file_sha256(digest, filepath):
+    with open(filepath, "rb") as handle:
+        while True:
+            chunk = handle.read(1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+
+
 def _sha256_path(path):
     digest = hashlib.sha256()
     if os.path.isfile(path):
-        with open(path, "rb") as handle:
-            while True:
-                chunk = handle.read(1 << 20)
-                if not chunk:
-                    break
-                digest.update(chunk)
+        _feed_file_sha256(digest, path)
         return digest.hexdigest()
     for root, dirs, files in os.walk(path):
         dirs.sort()
@@ -128,13 +133,39 @@ def _sha256_path(path):
             full = os.path.join(root, name)
             rel = os.path.relpath(full, path).encode("utf-8")
             digest.update(rel + b"\0")
-            with open(full, "rb") as handle:
-                while True:
-                    chunk = handle.read(1 << 20)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
+            _feed_file_sha256(digest, full)
     return digest.hexdigest()
+
+
+def _write_checkpoint_payload(tmp_dir, state, fmt, save_fn):
+    if save_fn is not None:
+        save_fn(tmp_dir)
+        return "dir"
+    if fmt == "npz":
+        import numpy as np
+
+        np.savez(os.path.join(tmp_dir, "state.npz"), **dict(state or {}))
+        return "npz"
+    if fmt == "json":
+        with open(os.path.join(tmp_dir, "state.json"), "w", encoding="utf-8") as handle:
+            json.dump(state, handle, allow_nan=False)
+        return "json"
+    with open(os.path.join(tmp_dir, "state.pkl"), "wb") as handle:
+        pickle.dump(state, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    return "pickle+json"
+
+
+def _swap_directory(tmp_dir, target_dir, backup_dir):
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    if os.path.exists(target_dir):
+        os.replace(target_dir, backup_dir)
+    try:
+        os.replace(tmp_dir, target_dir)
+    except OSError:
+        if os.path.exists(backup_dir) and not os.path.exists(target_dir):
+            os.replace(backup_dir, target_dir)
+        raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 class CheckpointHelper:
@@ -208,29 +239,14 @@ class CheckpointHelper:
                 flush=True,
             )
             return False
-        step_i = int(step)
-        phase_s = str(phase or "")
+        step_i, phase_s = int(step), str(phase or "")
         tmp_dir = os.path.join(self._scratch, "checkpoint.tmp.%d.%d" % (os.getpid(), step_i))
         target_dir = os.path.join(self._scratch, "checkpoint_latest")
         backup_dir = os.path.join(self._scratch, "checkpoint.prev.%d" % os.getpid())
         shutil.rmtree(tmp_dir, ignore_errors=True)
         try:
             os.makedirs(tmp_dir, exist_ok=True)
-            chosen_fmt = fmt
-            if save_fn is not None:
-                save_fn(tmp_dir)
-                chosen_fmt = "dir"
-            elif fmt == "npz":
-                import numpy as np
-
-                np.savez(os.path.join(tmp_dir, "state.npz"), **dict(state or {}))
-            elif fmt == "json":
-                with open(os.path.join(tmp_dir, "state.json"), "w", encoding="utf-8") as handle:
-                    json.dump(state, handle, allow_nan=False)
-            else:
-                chosen_fmt = "pickle+json"
-                with open(os.path.join(tmp_dir, "state.pkl"), "wb") as handle:
-                    pickle.dump(state, handle, protocol=pickle.HIGHEST_PROTOCOL)
+            chosen_fmt = _write_checkpoint_payload(tmp_dir, state, fmt, save_fn)
             meta = {
                 "step": step_i,
                 "phase": phase_s,
@@ -241,20 +257,9 @@ class CheckpointHelper:
             }
             with open(os.path.join(tmp_dir, "meta.json"), "w", encoding="utf-8") as handle:
                 json.dump(meta, handle, allow_nan=False)
-            shutil.rmtree(backup_dir, ignore_errors=True)
-            if os.path.exists(target_dir):
-                os.replace(target_dir, backup_dir)
-            try:
-                os.replace(tmp_dir, target_dir)
-            except OSError:
-                if os.path.exists(backup_dir) and not os.path.exists(target_dir):
-                    os.replace(backup_dir, target_dir)
-                raise
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            _swap_directory(tmp_dir, target_dir, backup_dir)
             self._save_cb(target_dir, step=step_i, phase=phase_s)
-            self.step = step_i
-            self.phase = phase_s
-            self.meta = meta
+            self.step, self.phase, self.meta = step_i, phase_s, meta
             return True
         except OSError as exc:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -349,110 +354,102 @@ def _clean_values(values, prefix="log"):
     return cleaned, has_non_finite
 
 
-def build_context(order, agent, rank):
-    main = rank["rank"] == 0
-    metrics_path = os.path.join(order["scratch_dir"], "metrics.jsonl")
-    live_interval = float(os.environ.get("SENDIT_LIVE_INTERVAL", "2.0"))
-    state = {
-        "calls": 0,
-        "last_wire": 0.0,
-        "last_phase": None,
-        "last_total": None,
-        "pending": None,
-    }
+class _LiveMetricsEmitter:
+    """Rate-limited metrics, progress, and event emitter backed by local JSONL."""
 
-    def _write_jsonl(entry):
+    def __init__(self, metrics_path, agent, main, live_interval):
+        self._path = metrics_path
+        self._agent = agent
+        self._main = main
+        self._interval = live_interval
+        self._calls = 0
+        self._last_wire = 0.0
+        self._last_phase = None
+        self._last_total = None
+        self._pending = None
+
+    def _write_jsonl(self, entry):
         try:
-            with open(metrics_path, "a", encoding="utf-8") as handle:
+            with open(self._path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry, allow_nan=False) + "\n")
         except OSError:
             pass
 
-    def _flush_pending():
-        pending = state["pending"]
+    def flush(self):
+        pending = self._pending
         if pending is None:
             return
-        state["pending"] = None
-        state["last_wire"] = time.monotonic()
-        agent.send(**pending)
+        self._pending = None
+        self._last_wire = time.monotonic()
+        self._agent.send(**pending)
 
-    def _send_live(msg, *, urgent=False):
+    def _send_live(self, msg, *, urgent=False):
         now = time.monotonic()
-        state["calls"] += 1
-        should_send = (
-            urgent
-            or state["calls"] <= 64
-            or (now - state["last_wire"]) >= live_interval
-        )
+        self._calls += 1
+        should_send = urgent or self._calls <= 64 or (now - self._last_wire) >= self._interval
         if should_send:
-            state["pending"] = None
-            state["last_wire"] = now
-            agent.send(**msg)
+            self._pending = None
+            self._last_wire = now
+            self._agent.send(**msg)
         else:
-            state["pending"] = msg
+            self._pending = msg
 
-    def log(values, step=None, total=None, phase=None):
-        if not main:
+    def _emit_step(self, kind, step_i, total_i, phase_s, values=None, urgent_extra=False):
+        record = {"time": time.time(), "step": step_i}
+        msg = {"type": kind, "step": step_i}
+        if values is not None:
+            record["values"] = values
+            msg["values"] = values
+        if total_i is not None:
+            record["total"] = total_i
+            msg["total"] = total_i
+        if phase_s is not None:
+            record["phase"] = phase_s
+            msg["phase"] = phase_s
+        self._write_jsonl(record)
+        phase_changed = phase_s is not None and phase_s != self._last_phase
+        total_changed = total_i is not None and total_i != self._last_total
+        if phase_s is not None:
+            self._last_phase = phase_s
+        if total_i is not None:
+            self._last_total = total_i
+        done_step = step_i is not None and total_i is not None and step_i >= total_i
+        self._send_live(msg, urgent=urgent_extra or phase_changed or total_changed or done_step)
+
+    def log(self, values, step=None, total=None, phase=None):
+        if not self._main:
             return
         cleaned, has_non_finite = _clean_values(values, "log")
-        step_i = None if step is None else int(step)
-        total_i = None if total is None else int(total)
-        phase_s = None if phase is None else str(phase)
-        record = {"time": time.time(), "step": step_i, "values": cleaned}
-        if total_i is not None:
-            record["total"] = total_i
-        if phase_s is not None:
-            record["phase"] = phase_s
-        _write_jsonl(record)
-        phase_changed = phase_s is not None and phase_s != state["last_phase"]
-        total_changed = total_i is not None and total_i != state["last_total"]
-        if phase_s is not None:
-            state["last_phase"] = phase_s
-        if total_i is not None:
-            state["last_total"] = total_i
-        msg = {"type": "metric", "step": step_i, "values": cleaned}
-        if total_i is not None:
-            msg["total"] = total_i
-        if phase_s is not None:
-            msg["phase"] = phase_s
-        done_step = step_i is not None and total_i is not None and step_i >= total_i
-        _send_live(msg, urgent=has_non_finite or phase_changed or total_changed or done_step)
+        self._emit_step(
+            "metric",
+            None if step is None else int(step),
+            None if total is None else int(total),
+            None if phase is None else str(phase),
+            values=cleaned,
+            urgent_extra=has_non_finite,
+        )
 
-    def progress(step, total=None, phase=None):
-        if not main:
+    def progress(self, step, total=None, phase=None):
+        if not self._main:
             return
-        step_i = int(step)
-        total_i = None if total is None else int(total)
-        phase_s = None if phase is None else str(phase)
-        record = {"time": time.time(), "step": step_i}
-        if total_i is not None:
-            record["total"] = total_i
-        if phase_s is not None:
-            record["phase"] = phase_s
-        _write_jsonl(record)
-        phase_changed = phase_s is not None and phase_s != state["last_phase"]
-        total_changed = total_i is not None and total_i != state["last_total"]
-        if phase_s is not None:
-            state["last_phase"] = phase_s
-        if total_i is not None:
-            state["last_total"] = total_i
-        msg = {"type": "progress", "step": step_i}
-        if total_i is not None:
-            msg["total"] = total_i
-        if phase_s is not None:
-            msg["phase"] = phase_s
-        done_step = total_i is not None and step_i >= total_i
-        _send_live(msg, urgent=phase_changed or total_changed or done_step)
+        self._emit_step(
+            "progress",
+            int(step),
+            None if total is None else int(total),
+            None if phase is None else str(phase),
+        )
 
-    def event(name, data=None):
-        if not main:
+    def event(self, name, data=None):
+        if not self._main:
             return
         name_s = str(name)
         cleaned, _ = _clean_values(data or {}, "event.%s" % name_s)
-        _write_jsonl({"time": time.time(), "event": {"name": name_s, "data": cleaned}})
-        _flush_pending()
-        agent.send(type="event", name=name_s, data=cleaned)
+        self._write_jsonl({"time": time.time(), "event": {"name": name_s, "data": cleaned}})
+        self.flush()
+        self._agent.send(type="event", name=name_s, data=cleaned)
 
+
+def _checkpoint_callbacks(order, agent, main):
     every_steps = order.get("checkpoint_every_steps")
     stop_at = order.get("checkpoint_stop_at")
     last_saved = [int(order.get("resume_step") or 0)]
@@ -460,16 +457,12 @@ def build_context(order, agent, rank):
     def checkpoint_due(step=None):
         if agent.due.is_set():
             return True
-        if step is not None:
-            step_i = int(step)
-            if stop_at is not None and step_i >= int(stop_at):
-                return True
-            if every_steps is not None and step_i > 0 and (step_i - last_saved[0]) >= int(every_steps):
-                return True
-        return False
-
-    def stopping():
-        return agent.stopping.is_set()
+        if step is None:
+            return False
+        step_i = int(step)
+        if stop_at is not None and step_i >= int(stop_at):
+            return True
+        return every_steps is not None and step_i > 0 and (step_i - last_saved[0]) >= int(every_steps)
 
     def save_checkpoint(path, step=0, phase=""):
         step_i = int(step)
@@ -481,39 +474,33 @@ def build_context(order, agent, rank):
         if main:
             agent.save(path, step_i, phase=phase, stop_after=hit_test_stop)
 
-    helper = CheckpointHelper(order, checkpoint_due, save_checkpoint)
+    return checkpoint_due, agent.stopping.is_set, save_checkpoint
 
-    context = {
-        name: order[name]
-        for name in (
-            "params",
-            "seed",
-            "seeds",
-            "axes",
-            "arm",
-            "stage",
-            "task",
-            "mode",
-            "datasets",
-            "inputs",
-            "records",
-            "scratch_dir",
-            "resume_from",
-            "resume_step",
-        )
-    }
+
+def build_context(order, agent, rank):
+    main = rank["rank"] == 0
+    metrics_path = os.path.join(order["scratch_dir"], "metrics.jsonl")
+    live_interval = float(os.environ.get("SENDIT_LIVE_INTERVAL", "2.0"))
+    emitter = _LiveMetricsEmitter(metrics_path, agent, main, live_interval)
+    checkpoint_due, stopping, save_checkpoint = _checkpoint_callbacks(order, agent, main)
+    helper = CheckpointHelper(order, checkpoint_due, save_checkpoint)
+    fields = (
+        "params", "seed", "seeds", "axes", "arm", "stage", "task", "mode",
+        "datasets", "inputs", "records", "scratch_dir", "resume_from", "resume_step",
+    )
+    context = {name: order[name] for name in fields}
     context.update(
         resume_phase=order.get("resume_phase", ""),
-        log=log,
-        progress=progress,
-        event=event,
+        log=emitter.log,
+        progress=emitter.progress,
+        event=emitter.event,
         checkpoint_due=checkpoint_due,
         stopping=stopping,
         save_checkpoint=save_checkpoint,
         checkpoint=helper,
         distributed=rank,
     )
-    return context, _flush_pending
+    return context, emitter.flush
 
 
 def rank_details(order):
@@ -559,6 +546,22 @@ def refuse_forbidden(order):
         )
 
 
+def _validate_result(raw):
+    result = plain({} if raw is None else raw)
+    if not isinstance(result, dict):
+        return result, "the function must return a dict, not %s" % type(result).__name__
+    place = find_not_finite(result)
+    if place:
+        return result, "%s is not a finite number" % place
+    size = len(json.dumps(result).encode("utf-8"))
+    if size > MAX_RESULT_BYTES:
+        return result, (
+            "the result is %d bytes and the limit is %d. "
+            "Write large results to a declared output file" % (size, MAX_RESULT_BYTES)
+        )
+    return result, None
+
+
 def main():
     agent = Agent(os.environ["SENDIT_SOCKET"])
     agent.send(type="hello", pid=os.getpid(), python=sys.version.split()[0])
@@ -581,21 +584,7 @@ def main():
 
             result = asyncio.run(result)
         flush_live()
-        result = plain({} if result is None else result)
-        problem = None
-        if not isinstance(result, dict):
-            problem = "the function must return a dict, not %s" % type(result).__name__
-        else:
-            place = find_not_finite(result)
-            if place:
-                problem = "%s is not a finite number" % place
-        if problem is None:
-            size = len(json.dumps(result).encode("utf-8"))
-            if size > MAX_RESULT_BYTES:
-                problem = (
-                    "the result is %d bytes and the limit is %d. "
-                    "Write large results to a declared output file" % (size, MAX_RESULT_BYTES)
-                )
+        result, problem = _validate_result(result)
         if rank["rank"] == 0:
             if problem:
                 agent.send(type="error", kind="invalid_output", message=problem, traceback="")
@@ -603,10 +592,8 @@ def main():
             agent.send(type="result", result=result)
         return 0
     except BaseException as error:  # The agent must hear about every way of failing.
-        try:
+        with contextlib.suppress(Exception):
             flush_live()
-        except Exception:
-            pass
         text = traceback.format_exc()
         print(text, file=sys.stderr, flush=True)
         agent.send(

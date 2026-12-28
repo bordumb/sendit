@@ -801,7 +801,12 @@ def start_ui_server(
         assert last_err is not None
         raise last_err
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, name="sendit-ui", daemon=True)
+    thread = threading.Thread(
+        target=httpd.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        name="sendit-ui",
+        daemon=True,
+    )
     thread.start()
     return UIServer(
         httpd=httpd,

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import textwrap
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -105,6 +107,19 @@ class Project:
         document = self.document()
         plan = Compiler(document, gather_facts(document, self.root)).plan(Selection(**selection))
         return {job.key: job.id for job in plan.jobs}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _fast_test_mode() -> Iterator[None]:
+    previous = os.environ.get("SENDIT_TEST_FAST")
+    os.environ["SENDIT_TEST_FAST"] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("SENDIT_TEST_FAST", None)
+        else:
+            os.environ["SENDIT_TEST_FAST"] = previous
 
 
 @pytest.fixture

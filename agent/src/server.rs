@@ -1,7 +1,8 @@
 //! Answering coordinators over a Unix socket, one JSON message per line.
 
-use crate::agent::{Agent, socket_path};
-use crate::jobs::Stop;
+use crate::agent::{Agent, Stop, socket_path};
+use crate::jobs;
+use crate::prepare;
 use crate::wire::Request;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -125,8 +126,8 @@ fn handle(agent: &Arc<Agent>, op: &str, args: Value) -> Result<Value, String> {
         checkpoint: args["checkpoint"].as_bool().unwrap_or(false),
     };
     match op {
-        "run" => agent.run(parse(args)?)?,
-        "prepare" => agent.prepare(parse(args)?),
+        "run" => jobs::start(agent, parse(args)?)?,
+        "prepare" => prepare::start(agent, parse(args)?),
         "stop" => agent.stop(&text(&args, "job_id"), attempt, stop()),
         "stop_all" => agent.stop_all(&stop()),
         "release" => agent.release(&text(&args, "job_id"), attempt),

@@ -102,7 +102,9 @@ def service(tmp_path):
             pass
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     yield {"url": f"http://127.0.0.1:{server.server_port}", "ca_file": str(folder / "cert.pem")}
     server.shutdown()
 
@@ -124,6 +126,10 @@ def test_freezing_from_the_command_line_publishes_the_hash(tmp_path, capsys, mon
         # The command reads its settings beside the study file.
         settings = (lab.root / "clients/me/sendit.toml").read_text()
         (lab.root / "sendit.toml").write_text(settings)
+        # Keep 3 tuning seeds for outlook estimation and 6 confirm seeds for "Holds" + 38 jobs,
+        # but run 1 tuning trial per arm instead of 3.
+        lab.edit("trials_per_arm = 3", "trials_per_arm = 1")
+        lab.edit("space = { lr = [0.1, 0.2, 0.3] }", "space = { lr = [0.2] }")
         lab.tune()
         file = str(lab.study_file)
         assert run(["data", "seal", file]) == 0

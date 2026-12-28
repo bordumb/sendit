@@ -75,16 +75,20 @@ def _supervisor(folder: Path) -> int | None:
 
 def start(folder: Path) -> None:
     """Start the supervisor in the background, unless one runs."""
-    if _supervisor(folder) is None:
-        with (folder / "coordinator.log").open("ab") as log:
-            subprocess.Popen(
-                [sys.executable, "-m", _MODULE, "supervise", str(folder)],
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=log,
-                start_new_session=True,
-                cwd=folder,
-            )
+    if _supervisor(folder) is not None:
+        return
+    with (folder / "coordinator.log").open("ab") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", _MODULE, "supervise", str(folder)],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            cwd=folder,
+        )
+    deadline = time.monotonic() + 10.0
+    while _supervisor(folder) is None and proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.02)
 
 
 def stop(folder: Path) -> None:

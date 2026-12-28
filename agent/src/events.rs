@@ -108,7 +108,11 @@ impl EventLog {
             if read == 0 {
                 return Ok(offset);
             }
-            let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            // Skip malformed or partial lines so replay can continue from the next valid event.
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                offset += read as u64;
+                continue;
+            };
             if value["seq"].as_u64().unwrap_or(0) > seq {
                 return Ok(offset);
             }
@@ -120,6 +124,7 @@ impl EventLog {
     pub fn unfinished(&self) -> io::Result<Vec<(String, u32)>> {
         let mut open: Vec<(String, u32)> = Vec::new();
         for line in BufReader::new(File::open(&self.path)?).lines() {
+            // Skip malformed lines (e.g. a partial write on a full disk) during crash recovery.
             let Ok(value) = serde_json::from_str::<Value>(&line?) else { continue };
             let Some(id) = value["job_id"].as_str() else { continue };
             let entry = (id.to_owned(), value["attempt"].as_u64().unwrap_or(0) as u32);

@@ -29,7 +29,12 @@ class Shop(LocalProvider):
         here = self.stock.get(gpus, 0)
         found, refused = request.names[:here], request.names[here:]
         self.stock[gpus] = here - len(found)
-        options = {"agent_env": {"SENDIT_NVIDIA_SMI": str(smi)}}
+        options = {
+            "agent_env": {
+                "SENDIT_NVIDIA_SMI": str(smi),
+                "SENDIT_FAKE_CPUS": str(max(gpus, 8)),
+            }
+        }
         target = request.target.model_copy(update={"options": options})
         super().request(request.model_copy(update={"names": found, "target": target}))
         if refused:

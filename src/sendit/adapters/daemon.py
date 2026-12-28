@@ -80,6 +80,24 @@ def open_ledger(home: Home, blobs: BlobStorePort) -> tuple[SqliteLedger, bool]:
     return ledger, bool(claims)
 
 
+def _fast_test_mode() -> bool:
+    return os.environ.get("SENDIT_TEST_FAST") == "1"
+
+
+def _default_pace(*, idle_exit: float | None = None) -> Pace:
+    if _fast_test_mode():
+        return Pace(poll=0.02, idle_exit=idle_exit)
+    return Pace(idle_exit=idle_exit)
+
+
+class _Coordinator(Coordinator):
+    """Coordinator with a wake hook so shutdown does not wait for the next poll."""
+
+    def wake(self) -> None:
+        """Wake the polling loop immediately."""
+        self._changed.set()
+
+
 @dataclass
 class Pace:
     """How often the loops run."""
@@ -97,7 +115,7 @@ class Daemon:
     settings: SenditSettings
     owner: str
     targets: Mapping[str, Target] = field(default_factory=dict)
-    pace: Pace = field(default_factory=Pace)
+    pace: Pace = field(default_factory=_default_pace)
     tuning: Mapping[str, float] = field(default_factory=dict)
     provider_factory: Callable[[registry.Context], AllocationPort] = registry.build
     address: tuple[str, int] = ("127.0.0.1", 0)
@@ -125,7 +143,11 @@ class Daemon:
         self._building = threading.Lock()
         self._broken: dict[str, str] = {}
         own_disk = self.settings.store is None
-        self.copies = LedgerCopies(self.home.id, self.ledger, self.blobs)
+        self.copies = (
+            LedgerCopies(self.home.id, self.ledger, self.blobs, shortest=0.15)
+            if _fast_test_mode()
+            else LedgerCopies(self.home.id, self.ledger, self.blobs)
+        )
         epoch = self.ledger.claim_epoch() if own_disk else self.copies.claim()
         self._copying = not own_disk
         self.private = PrivateCopies(self.home, self.blobs, epoch)
@@ -146,13 +168,17 @@ class Daemon:
             find_search=search.find,
         )
         owner = f"{self.owner}-{self.home.id[:6]}"
-        self.coordinator = Coordinator(
+        tuning: dict[str, float] = (
+            {"poll_seconds": 0.05, "release_every": 0.2} if _fast_test_mode() else {}
+        )
+        tuning.update(self.tuning)
+        self.coordinator: _Coordinator = _Coordinator(
             tools,
             Settings(
                 owner=owner,
                 allow_local_cpu=not self.remote,
                 local_python=_local_python(env_root, self.home.root.parent),
-                **self.tuning,
+                **tuning,
             ),
             epoch=epoch,
         )
@@ -270,6 +296,8 @@ class Daemon:
                 self.end("nothing left to do")
                 return
             saved = self._keep_copy(saved, active=active)
+            if self._stop.is_set():
+                return
             self.coordinator.wait(self.pace.poll if active else min(1.0, self.pace.poll))
 
     def _keep_copy(self, before: int, *, active: bool) -> int:
@@ -319,6 +347,7 @@ class Daemon:
         _log.info("stopping: %s", reason)
         self.ended_by = reason
         self._stop.set()
+        self.coordinator.wake()
 
     def wait(self) -> str:
         """Block until something ends this coordinator, and return why."""
@@ -328,6 +357,7 @@ class Daemon:
     def stop(self) -> None:
         """Stop giving orders and let go of everything. Machines carry on alone."""
         self._stop.set()
+        self.coordinator.wake()
         self.server.shutdown()
         self.server.server_close()
         for thread in self._threads:
@@ -400,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
         values,
         owner_name(options.owner) if options.owner else owner,
         targets=targets,
-        pace=Pace(idle_exit=options.idle_exit),
+        pace=_default_pace(idle_exit=options.idle_exit),
         address=(host, int(port)),
         admin_token=os.environ.pop("SENDIT_ADMIN_TOKEN", None),
         remote=options.setup is not None,

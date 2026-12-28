@@ -1,8 +1,12 @@
 //! What this machine has, and which processes use its GPUs.
 
+use crate::clock;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const POLL: Duration = Duration::from_millis(50);
 
 fn smi() -> String {
     std::env::var("SENDIT_NVIDIA_SMI").unwrap_or_else(|_| "nvidia-smi".into())
@@ -31,12 +35,19 @@ pub fn gpus() -> Vec<Gpu> {
     text.lines()
         .filter_map(|line| {
             let part: Vec<&str> = line.split(',').map(str::trim).collect();
+            // Skip blank or malformed nvidia-smi lines.
+            let index = part.first()?.parse().ok()?;
+            let total_mib = part.get(2)?.parse().ok()?;
+            // Intended fallback to 0.0 when nvidia-smi prints `[N/A]` or `[Not Supported]` for memory.used.
+            let used_mib = part.get(3)?.parse().unwrap_or(0.0);
+            // Intended fallback to 0.0 when nvidia-smi prints `[N/A]` or `[Not Supported]` for utilization.
+            let busy = part.get(4)?.parse().unwrap_or(0.0);
             Some(Gpu {
-                index: part.first()?.parse().ok()?,
+                index,
                 model: (*part.get(1)?).to_owned(),
-                total_mib: part.get(2)?.parse().ok()?,
-                used_mib: part.get(3)?.parse().unwrap_or(0.0),
-                busy: part.get(4)?.parse().unwrap_or(0.0),
+                total_mib,
+                used_mib,
+                busy,
                 driver: (*part.get(5)?).to_owned(),
             })
         })
@@ -82,12 +93,68 @@ pub fn descends_from(mut pid: i32, root: i32, parents: &HashMap<i32, i32>) -> bo
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Exit {
+    Code(i32),
+    Signal(i32),
+}
+
+pub fn exit_status(pid: i32) -> Option<Exit> {
+    let mut status = 0;
+    // SAFETY: `status` is writable and `pid` is a child nobody else waits for.
+    let found = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    if found == 0 {
+        None
+    } else if libc::WIFSIGNALED(status) {
+        Some(Exit::Signal(libc::WTERMSIG(status)))
+    } else {
+        Some(Exit::Code(libc::WEXITSTATUS(status)))
+    }
+}
+
+fn signal_all(pid: i32, signal: i32) {
+    let parents = parents();
+    let family: Vec<i32> =
+        parents.keys().copied().filter(|&p| p != pid && descends_from(p, pid, &parents)).collect();
+    // SAFETY: kill has no memory effects. The child leads its own group.
+    unsafe {
+        libc::kill(-pid, signal);
+        for member in family {
+            libc::kill(member, signal);
+        }
+    }
+}
+
+/// Ask a job to end, then force it. The caller has already waited for a checkpoint.
+pub fn end_politely(pid: i32, patience: f64) {
+    signal_all(pid, libc::SIGTERM);
+    let deadline = clock::steady() + patience;
+    while clock::steady() < deadline {
+        if exit_status(pid).is_some() {
+            break;
+        }
+        std::thread::sleep(POLL);
+    }
+    kill_all(pid);
+}
+
+pub fn kill_all(pid: i32) {
+    signal_all(pid, libc::SIGKILL);
+    for _ in 0..100 {
+        if exit_status(pid).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn memory_gb() -> f64 {
     // SAFETY: sysconf has no preconditions.
     let (pages, size) =
         unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
     let physical = pages.max(0) as f64 * size.max(0) as f64;
     // Inside a container the limit is usually lower than the machine's memory.
+    // Missing cgroup files (macOS, bare metal) or `"max"` mean no cgroup cap.
     let limit = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
         .iter()
         .filter_map(|path| std::fs::read_to_string(path).ok()?.trim().parse::<f64>().ok())
@@ -97,6 +164,13 @@ fn memory_gb() -> f64 {
 }
 
 fn cpus() -> usize {
+    if let Some(n) = std::env::var("SENDIT_FAKE_CPUS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n;
+    }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let quota = std::fs::read_to_string("/sys/fs/cgroup/cpu.max").ok().and_then(|text| {
         let (quota, period) = text.trim().split_once(' ')?;

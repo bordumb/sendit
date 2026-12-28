@@ -1,22 +1,152 @@
 //! The state one agent keeps: its lease, its jobs and who may give it orders.
 
-use crate::blobs::Blobs;
+use crate::blobs::{Blobs, hex};
 use crate::clock;
 use crate::compile::{CompileCache, SETTLED};
 use crate::events::EventLog;
-use crate::jobs::{self, Handle, Stop, short_name};
 use crate::machine;
-use crate::wire::{JobOrder, PROTOCOL, Preparation};
+use crate::wire::{JobOrder, PROTOCOL};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[derive(Clone)]
+pub struct Stop {
+    pub reason: String,
+    pub grace: f64,
+    pub checkpoint: bool,
+}
+
+/// The parts of a running attempt that other threads may touch.
+#[derive(Default)]
+pub struct Handle {
+    pub pid: AtomicI32,
+    stop: Mutex<Option<Stop>>,
+    over_memory: Mutex<Option<String>>,
+    peak_gpu_mib: Mutex<f64>,
+    /// Readings of how busy the job's GPUs are: how many, and their sum in percent.
+    gpu_busy: Mutex<(u32, f64)>,
+    pub gpus: Vec<u32>,
+    ranks: Mutex<Vec<UnixStream>>,
+    vram_limit_mib: Option<f64>,
+}
+
+impl Handle {
+    pub fn new(vram_limit_mib: Option<f64>, gpus: Vec<u32>) -> Self {
+        Self { vram_limit_mib, gpus, ..Self::default() }
+    }
+
+    pub fn stop(&self, stop: Stop) {
+        let mut slot = self.stop.lock().unwrap();
+        // A second, shorter deadline replaces the first. A longer one does not.
+        if slot.as_ref().is_none_or(|old| stop.grace < old.grace) {
+            *slot = Some(stop);
+        }
+    }
+
+    pub fn stopping(&self) -> Option<Stop> {
+        self.stop.lock().unwrap().clone()
+    }
+
+    pub fn add_rank(&self, stream: UnixStream) {
+        self.ranks.lock().unwrap().push(stream);
+    }
+
+    pub fn clear_ranks(&self) {
+        self.ranks.lock().unwrap().clear();
+    }
+
+    pub fn ask_for_checkpoint(&self) {
+        for rank in self.ranks.lock().unwrap().iter_mut() {
+            let _ = rank.write_all(b"{\"type\":\"checkpoint_due\"}\n");
+        }
+    }
+
+    pub fn ask_for_stopping(&self, reason: &str, checkpoint: bool) {
+        let msg = json!({ "type": "stopping", "reason": reason, "checkpoint": checkpoint });
+        let line = format!("{msg}\n");
+        for rank in self.ranks.lock().unwrap().iter_mut() {
+            let _ = rank.write_all(line.as_bytes());
+        }
+    }
+
+    pub fn note_gpu_busy(&self, percent: f64) {
+        let mut busy = self.gpu_busy.lock().unwrap();
+        *busy = (busy.0 + 1, busy.1 + percent);
+    }
+
+    pub fn mean_busy(&self) -> Option<f64> {
+        let (count, sum) = *self.gpu_busy.lock().unwrap();
+        (count > 0).then(|| sum / f64::from(count))
+    }
+
+    pub fn note_gpu_use(&self, mib: f64) {
+        let mut peak = self.peak_gpu_mib.lock().unwrap();
+        *peak = peak.max(mib);
+        if let Some(limit) = self.vram_limit_mib.filter(|limit| mib > limit * 1.02) {
+            self.over_memory.lock().unwrap().get_or_insert(format!(
+                "used {:.1} GB of GPU memory after asking for {:.1} GB",
+                mib / 1024.0,
+                limit / 1024.0
+            ));
+        }
+    }
+
+    pub fn peak_gpu_mib(&self) -> f64 {
+        *self.peak_gpu_mib.lock().unwrap()
+    }
+
+    pub fn take_over_memory(&self) -> Option<String> {
+        self.over_memory.lock().unwrap().take()
+    }
+}
+
+/// A short, stable name for a folder, used for socket paths, which must be short.
+pub fn short_name(path: &Path) -> String {
+    hex(&Sha256::digest(path.as_os_str().as_encoded_bytes()))[..16].to_owned()
+}
+
+#[derive(Deserialize)]
+struct SavedState {
+    epoch: u64,
+    ends_wall: f64,
+}
+
+fn load_saved_state(path: &Path) -> io::Result<Option<SavedState>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("could not read {}: {error}", path.display()),
+            ));
+        }
+    };
+    let state: SavedState = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt agent state in {}: {error}", path.display()),
+        )
+    })?;
+    if !state.ends_wall.is_finite() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt agent state in {}: ends_wall must be finite", path.display()),
+        ));
+    }
+    Ok(Some(state))
+}
 
 pub struct Options {
     pub dir: PathBuf,
@@ -86,13 +216,12 @@ impl Agent {
         }
         let blobs =
             Blobs::new(options.dir.join("blobs"), options.shared_store.clone(), events.clone())?;
-        let saved: Value = fs::read(options.dir.join("state.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(Value::Null);
+        let saved = load_saved_state(&options.dir.join("state.json"))?;
         // A restart must never extend a lease that was already running.
-        let left =
-            saved["ends_wall"].as_f64().map_or(options.lease_seconds, |ends| ends - clock::wall());
+        let (epoch, left) = match saved {
+            Some(state) => (state.epoch, state.ends_wall - clock::wall()),
+            None => (0, options.lease_seconds),
+        };
         let compiled = CompileCache::new(options.dir.join("compiled"))?;
         let agent = Arc::new(Self {
             compiled,
@@ -103,7 +232,7 @@ impl Agent {
             setting_up: Mutex::new(()),
             node: options.node,
             lease: Mutex::new(Lease {
-                epoch: saved["epoch"].as_u64().unwrap_or(0),
+                epoch,
                 ends: clock::steady() + left,
                 length: options.lease_seconds,
                 draining: false,
@@ -234,8 +363,8 @@ impl Agent {
         text
     }
 
-    /// Start an attempt. Asking twice for the same one starts it once.
-    pub fn run(self: &Arc<Self>, order: JobOrder) -> Result<(), String> {
+    /// Record an attempt as running. Asking twice for the same one returns `Ok(None)`.
+    pub fn accept_job(&self, order: &JobOrder) -> Result<Option<Arc<Handle>>, String> {
         let name = (order.job_id.clone(), order.attempt);
         if !crate::blobs::valid_hash(&order.job_id) {
             return Err("invalid job ID".into());
@@ -248,37 +377,20 @@ impl Agent {
         {
             let mut running = self.running.lock().unwrap();
             if running.contains_key(&name) {
-                return Ok(());
+                return Ok(None);
             }
             let marker = self.dir.join("work").join(format!(".{}-{}", name.0, name.1));
             if fs::OpenOptions::new().write(true).create_new(true).open(marker).is_err() {
-                return Ok(());
+                return Ok(None);
             }
             running.insert(name.clone(), handle.clone());
         }
         self.events.emit("accepted", Some((&name.0, name.1)), json!({ "key": order.key }));
-        let agent = self.clone();
-        std::thread::spawn(move || {
-            jobs::run(&agent, &order, &handle);
-            agent.running.lock().unwrap().remove(&name);
-        });
-        Ok(())
+        Ok(Some(handle))
     }
 
-    pub fn prepare(self: &Arc<Self>, plan: Preparation) {
-        let agent = self.clone();
-        std::thread::spawn(move || {
-            let answer = match agent.check(&plan) {
-                Ok(output) => json!({ "ok": true, "message": "", "output": output }),
-                Err(problem) => json!({
-                    "ok": false,
-                    "kind": problem.kind,
-                    "message": problem.message,
-                    "output": problem.traceback,
-                }),
-            };
-            agent.events.emit("prepared", None, answer);
-        });
+    pub fn finish_job(&self, id: &str, attempt: u32) {
+        self.running.lock().unwrap().remove(&(id.to_owned(), attempt));
     }
 
     /// Copy the compiled programs to the store, so later machines can start with them.
@@ -322,7 +434,7 @@ impl Agent {
         for handle in self.running.lock().unwrap().values() {
             let pid = handle.pid.load(Ordering::SeqCst);
             if pid > 0 {
-                jobs::kill_all(pid);
+                machine::kill_all(pid);
             }
         }
     }
@@ -410,5 +522,74 @@ impl Agent {
             }
             std::thread::sleep(Duration::from_secs(2));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_options(dir: &Path, lease_seconds: f64) -> Options {
+        Options {
+            dir: dir.to_owned(),
+            node: "test-node".into(),
+            lease_seconds,
+            on_expire: None,
+            shared_store: None,
+        }
+    }
+
+    #[test]
+    fn missing_state_starts_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::new(test_options(dir.path(), 3600.0)).unwrap();
+        assert!(agent.in_charge(0));
+        assert!(agent.lease_left() > 3500.0 && agent.lease_left() <= 3600.5);
+        assert!(dir.path().join("state.json").is_file());
+    }
+
+    #[test]
+    fn corrupt_state_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        fs::write(&state_path, b"{not valid json").unwrap();
+
+        let err = match Agent::new(test_options(dir.path(), 3600.0)) {
+            Ok(_) => panic!("corrupt state.json must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("corrupt agent state"));
+        assert_eq!(fs::read(&state_path).unwrap(), b"{not valid json");
+    }
+
+    #[test]
+    fn incomplete_state_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        fs::write(&state_path, b"{}").unwrap();
+
+        let err = match Agent::new(test_options(dir.path(), 3600.0)) {
+            Ok(_) => panic!("incomplete state.json must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&state_path).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn saved_state_preserves_epoch_and_lease_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ends_wall = clock::wall() + 600.0;
+        fs::write(
+            dir.path().join("state.json"),
+            json!({ "epoch": 5, "ends_wall": ends_wall }).to_string(),
+        )
+        .unwrap();
+
+        let agent = Agent::new(test_options(dir.path(), 3600.0)).unwrap();
+        assert!(agent.in_charge(5));
+        assert!(agent.greet(4).is_err());
+        assert!(agent.lease_left() > 500.0 && agent.lease_left() <= 605.0);
     }
 }

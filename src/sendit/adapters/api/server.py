@@ -38,7 +38,9 @@ def serve(
     Handler.service, Handler.heard = service, staticmethod(heard)
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, name="api", daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, name="api", daemon=True
+    ).start()
     return server
 
 

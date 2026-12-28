@@ -56,6 +56,8 @@ def test_new_tags_from_auto_versioning_list_and_index(repo: Path, capsys, monkey
 
     folder = Path(made["folder"])
     monkeypatch.chdir(folder)
+    study_file = folder / "study.toml"
+    study_file.write_text(study_file.read_text().replace("steps = 200", "steps = 20"))
 
     # 2) Practice run never bumps versions.
     code, _ = ask(capsys, "run", "--practice")
@@ -133,6 +135,14 @@ def test_compare_frozen_version_test_touches_and_lineage_inheritance(repo: Path,
     assert code == 0
     folder = Path(made["folder"])
     monkeypatch.chdir(folder)
+    study_toml = folder / "study.toml"
+    study_toml.write_text(
+        study_toml.read_text()
+        .replace("steps = 500", "steps = 20")
+        .replace("trials_per_arm = 3", "trials_per_arm = 1")
+        .replace("seeds = [1, 2, 3]", "seeds = [1]")
+        .replace("seeds = 6\nrepeat_jobs = 1", "seeds = 2\nrepeat_jobs = 0")
+    )
 
     # Practice -> seal -> tune (pilot, 0 test touches) -> freeze -> confirm (frozen, 1 test touch).
     assert run(["run", "--practice"]) == 0

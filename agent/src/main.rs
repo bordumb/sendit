@@ -7,6 +7,7 @@ mod compile;
 mod events;
 mod jobs;
 mod machine;
+mod prepare;
 mod seal;
 mod server;
 mod wire;
@@ -180,7 +181,11 @@ fn start(options: &HashMap<String, String>) -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let log = fs::read_to_string(dir.join("agent.log")).unwrap_or_default();
+    // Best-effort log tail for diagnostics; include any read failure instead of hiding it.
+    let log = match fs::read_to_string(dir.join("agent.log")) {
+        Ok(text) => text,
+        Err(error) => format!("(could not read agent.log: {error})"),
+    };
     Err(io::Error::other(format!("the agent did not start: {}", log.trim())))
 }
 

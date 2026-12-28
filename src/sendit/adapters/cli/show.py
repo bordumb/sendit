@@ -325,104 +325,110 @@ def _detail(job: dict[str, Any], specs: Mapping[str, Mapping[str, Any]] | None =
     return " · ".join(notes)
 
 
-def metrics_table(
-    found: dict[str, Any], *, sparkline_flag: bool = False, format_name: str = "text"
-) -> None:
-    """Render `sendit metrics` in text, sparkline, CSV, or JSON format."""
-    if format_name == "json" or Mode.json:
-        data(found)
-        return
-    series: list[dict[str, Any]] = found.get("series") or []
-    specs: Mapping[str, Mapping[str, Any]] = found.get("specs") or {}
-    if format_name == "csv":
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        has_points = any("points" in row for row in series)
-        if has_points:
-            writer.writerow(("job", "arm", "seed", "stage", "status", "metric", "step", "time", "value"))
-            for row in series:
-                for pt in row.get("points") or ():
-                    writer.writerow(
-                        (
-                            row["job"],
-                            row["arm"] or "",
-                            row["seed"],
-                            row["stage"],
-                            row["status"],
-                            row["metric"],
-                            "" if pt.get("step") is None else pt["step"],
-                            "" if pt.get("time") is None else pt["time"],
-                            pt["value"],
-                        )
-                    )
-        else:
-            writer.writerow(("job", "arm", "seed", "stage", "status", "metric", "last", "min", "max", "count"))
-            for row in series:
-                writer.writerow(
-                    (
-                        row["job"],
-                        row["arm"] or "",
-                        row["seed"],
-                        row["stage"],
-                        row["status"],
-                        row["metric"],
-                        row["last"],
-                        row["min"],
-                        row["max"],
-                        row["count"],
-                    )
-                )
-        sys.stdout.write(buf.getvalue())
-        return
+def _metric_label(
+    metric: str, specs: Mapping[str, Mapping[str, Any]]
+) -> tuple[Mapping[str, Any] | None, str]:
+    spec = specs.get(metric)
+    return spec, str((spec or {}).get("label") or metric)
 
-    if found.get("scores_hidden"):
-        say("Claim metrics stay hidden until every job finishes. Use --peek to look early", "dim")
-    if not series:
-        say("No visible metrics recorded yet.")
-        return
-    if sparkline_flag:
-        rows = []
-        for row in series:
-            spec = specs.get(row["metric"])
-            label = str((spec or {}).get("label") or row["metric"])
-            warn_mark = " ⚠" if row.get("warning") else ""
+
+def _csv_point_rows(series: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]:
+    rows: list[tuple[Any, ...]] = []
+    for row in series:
+        for pt in row.get("points") or ():
             rows.append(
                 (
                     row["job"],
-                    label,
-                    _fmt_value(float(row["last"]), spec) + warn_mark,
-                    _fmt_value(float(row["min"]), spec),
-                    _fmt_value(float(row["max"]), spec),
-                    render_sparkline(row.get("spark") or ()),
+                    row["arm"] or "",
+                    row["seed"],
+                    row["stage"],
+                    row["status"],
+                    row["metric"],
+                    "" if pt.get("step") is None else pt["step"],
+                    "" if pt.get("time") is None else pt["time"],
+                    pt["value"],
                 )
             )
-        table(("Job", "Metric", "Last", "Min", "Max", "Trend"), rows)
-        return
+    return rows
 
-    by_arm = found.get("by_arm") or []
-    has_arms = any(row.get("arm") != "(default)" for row in by_arm)
-    if has_arms and by_arm:
-        rows = []
-        for row in by_arm:
-            spec = specs.get(row["metric"])
-            label = str((spec or {}).get("label") or row["metric"])
-            rows.append(
-                (
-                    row["arm"],
-                    label,
-                    str(row["n"]),
-                    _fmt_value(float(row["mean"]), spec),
-                    _fmt_value(float(row["min"]), spec),
-                    _fmt_value(float(row["max"]), spec),
-                )
-            )
-        table(("Arm", "Metric", "N", "Mean", "Min", "Max"), rows)
-        return
 
+def _csv_summary_rows(series: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]:
+    return [
+        (
+            row["job"],
+            row["arm"] or "",
+            row["seed"],
+            row["stage"],
+            row["status"],
+            row["metric"],
+            row["last"],
+            row["min"],
+            row["max"],
+            row["count"],
+        )
+        for row in series
+    ]
+
+
+def _write_metrics_csv(series: Sequence[Mapping[str, Any]]) -> None:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    if any("points" in row for row in series):
+        writer.writerow(("job", "arm", "seed", "stage", "status", "metric", "step", "time", "value"))
+        writer.writerows(_csv_point_rows(series))
+    else:
+        writer.writerow(
+            ("job", "arm", "seed", "stage", "status", "metric", "last", "min", "max", "count")
+        )
+        writer.writerows(_csv_summary_rows(series))
+    sys.stdout.write(buf.getvalue())
+
+
+def _render_sparkline_table(
+    series: Sequence[Mapping[str, Any]], specs: Mapping[str, Mapping[str, Any]]
+) -> None:
     rows = []
     for row in series:
-        spec = specs.get(row["metric"])
-        label = str((spec or {}).get("label") or row["metric"])
+        spec, label = _metric_label(row["metric"], specs)
+        warn_mark = " ⚠" if row.get("warning") else ""
+        rows.append(
+            (
+                row["job"],
+                label,
+                _fmt_value(float(row["last"]), spec) + warn_mark,
+                _fmt_value(float(row["min"]), spec),
+                _fmt_value(float(row["max"]), spec),
+                render_sparkline(row.get("spark") or ()),
+            )
+        )
+    table(("Job", "Metric", "Last", "Min", "Max", "Trend"), rows)
+
+
+def _render_by_arm_table(
+    by_arm: Sequence[Mapping[str, Any]], specs: Mapping[str, Mapping[str, Any]]
+) -> None:
+    rows = []
+    for row in by_arm:
+        spec, label = _metric_label(row["metric"], specs)
+        rows.append(
+            (
+                row["arm"],
+                label,
+                str(row["n"]),
+                _fmt_value(float(row["mean"]), spec),
+                _fmt_value(float(row["min"]), spec),
+                _fmt_value(float(row["max"]), spec),
+            )
+        )
+    table(("Arm", "Metric", "N", "Mean", "Min", "Max"), rows)
+
+
+def _render_job_metrics_table(
+    series: Sequence[Mapping[str, Any]], specs: Mapping[str, Mapping[str, Any]]
+) -> None:
+    rows = []
+    for row in series:
+        spec, label = _metric_label(row["metric"], specs)
         warn_mark = " ⚠" if row.get("warning") else ""
         rows.append(
             (
@@ -437,6 +443,35 @@ def metrics_table(
     table(("Job", "Status", "Metric", "Last", "Min", "Max"), rows)
 
 
+def metrics_table(
+    found: dict[str, Any], *, sparkline_flag: bool = False, format_name: str = "text"
+) -> None:
+    """Render `sendit metrics` in text, sparkline, CSV, or JSON format."""
+    if format_name == "json" or Mode.json:
+        data(found)
+        return
+    series: list[dict[str, Any]] = found.get("series") or []
+    specs: Mapping[str, Mapping[str, Any]] = found.get("specs") or {}
+    if format_name == "csv":
+        _write_metrics_csv(series)
+        return
+
+    if found.get("scores_hidden"):
+        say("Claim metrics stay hidden until every job finishes. Use --peek to look early", "dim")
+    if not series:
+        say("No visible metrics recorded yet.")
+        return
+    if sparkline_flag:
+        _render_sparkline_table(series, specs)
+        return
+
+    by_arm = found.get("by_arm") or []
+    if by_arm and any(row.get("arm") != "(default)" for row in by_arm):
+        _render_by_arm_table(by_arm, specs)
+        return
+    _render_job_metrics_table(series, specs)
+
+
 def failures(run: dict[str, Any]) -> None:
     """Print the full reason for every job that failed."""
     for job in run["job_list"]:
@@ -446,3 +481,21 @@ def failures(run: dict[str, Any]) -> None:
             say(f"{job['key']} failed: {failure.get('message') or failure.get('reason')}", "red")
             if failure.get("traceback"):
                 say(failure["traceback"].rstrip())
+
+
+__all__ = [
+    "Mode",
+    "data",
+    "err",
+    "failures",
+    "labelled",
+    "metrics_table",
+    "out",
+    "render_status",
+    "run_line",
+    "run_status",
+    "say",
+    "since",
+    "table",
+    "warn",
+]
