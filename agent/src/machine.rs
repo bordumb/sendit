@@ -164,6 +164,13 @@ fn memory_gb() -> f64 {
 }
 
 fn cpus() -> usize {
+    if let Some(n) = std::env::var("SENDIT_FAKE_CPUS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        return n;
+    }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let quota = std::fs::read_to_string("/sys/fs/cgroup/cpu.max").ok().and_then(|text| {
         let (quota, period) = text.trim().split_once(' ')?;

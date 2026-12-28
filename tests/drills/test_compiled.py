@@ -16,7 +16,7 @@ def run_stage(ctx):
     program = os.path.join(folder, "program-" + str(ctx["params"].get("size", 0)))
     cold = not os.path.exists(program)
     if cold:
-        time.sleep(ctx["params"].get("compile", 0.65))
+        time.sleep(ctx["params"].get("compile", 1.2))
         with open(program + ".tmp", "w") as f:
             f.write("compiled")
         os.rename(program + ".tmp", program)
@@ -40,6 +40,7 @@ def gpus(project, monkeypatch, bench):
     smi.write_text(f'#!/bin/sh\ncase "$1" in --query-gpu*) echo "{rows}" ;; esac\n')
     smi.chmod(0o755)
     monkeypatch.setenv("SENDIT_NVIDIA_SMI", str(smi))
+    monkeypatch.setenv("SENDIT_FAKE_CPUS", "8")
     project.runner.write_text(COMPILER)
     project.edit("seeds = [1, 2]", "seeds = [1, 2, 3, 4, 5, 6]")
     project.edit(

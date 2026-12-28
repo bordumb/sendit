@@ -33,6 +33,7 @@ WRAP
         ;;
     *) cargo build --release --quiet --target "$target" ;;
     esac
+    rm -f "$bin/sendit-agent-$target"
     cp "target/$target/release/sendit-agent" "$bin/sendit-agent-$target"
     echo "built $bin/sendit-agent-$target"
 done

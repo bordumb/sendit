@@ -183,7 +183,7 @@ def test_up_run_and_down_on_your_own_machines(lab, capsys):
     assert ask(capsys, "coordinator", "up")[0] == 3
     assert lab.folder("box1") is None
     code, found = ask(capsys, "coordinator", "up", "--yes")
-    assert code == 0 and found["state"] == "running"
+    assert code == 0 and found["state"] == "running", found
     first = lab.door("box1")["pid"]
     assert ask(capsys, "coordinator", "up", "--yes")[0] == 0
     assert lab.door("box1")["pid"] == first, "nothing changed, so nothing restarts"
