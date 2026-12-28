@@ -19,11 +19,14 @@ from ..domain.ledger import SYSTEM, EntryType
 from ..domain.primitives import tuples
 from ..domain.study import Mode
 from .coordinator import RefusedError
-from .files_view import list_run_files, reusable_jobs
+from .files_view import collect_files_for_states, list_run_files, reusable_jobs
 from .gpu_catalog import find_gpu_alternatives, query_offers
 from .metrics_view import build_metrics_view
 from .reaper import Reaper, provider_key
 from .run_views import (
+    build_job_detail,
+    build_machines,
+    build_overview,
     entries_view,
     hello_view,
     logs_view,
@@ -256,15 +259,59 @@ def _hello(service: Service, who: Grant, args: dict[str, Any]) -> Any:
 
 @operation("runs", Power.READ)
 def _runs(service: Service, who: Grant, args: dict[str, Any]) -> Any:
-    """List runs, newest first."""
+    """List runs, newest first, with optional filtering and pagination."""
     del who
     now, coordinator = service.clock(), service.coordinator
     with coordinator.lock:
         return runs_view(
             list(coordinator.runs.values()),
             now=now,
-            limit=args.get("limit", 20),
+            limit=int(args.get("limit", 20)),
             note_for=coordinator.note,
+            study=args.get("study"),
+            status=args.get("status"),
+            mode=args.get("mode"),
+            q=args.get("q"),
+            offset=int(args.get("offset", 0)),
+            paged=bool(args.get("paged", False)),
+        )
+
+
+@operation("overview", Power.READ)
+def _overview(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Return lightweight workspace KPIs, active runs, alerts, and paginated cross-run jobs."""
+    del who
+    now, coordinator = service.clock(), service.coordinator
+    with coordinator.lock:
+        runs = list(coordinator.runs.values())
+        return build_overview(
+            runs,
+            coordinator.note,
+            now,
+            status=args.get("status"),
+            stage=args.get("stage"),
+            study=args.get("study"),
+            q=args.get("q"),
+            alerts_only=bool(args.get("alerts_only", False)),
+            limit=int(args.get("limit", 50)),
+            offset=int(args.get("offset", 0)),
+        )
+
+
+@operation("machines", Power.READ)
+def _machines(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Return paginated fleet history and cost-efficiency totals across runs."""
+    del who
+    now, coordinator = service.clock(), service.coordinator
+    with coordinator.lock:
+        runs = list(coordinator.runs.values())
+        return build_machines(
+            runs,
+            now,
+            active_only=bool(args.get("active_only", False)),
+            no_stock=bool(args.get("no_stock", False)),
+            limit=int(args.get("limit", 100)),
+            offset=int(args.get("offset", 0)),
         )
 
 
@@ -282,13 +329,21 @@ def _status(service: Service, who: Grant, args: dict[str, Any]) -> Any:
 
 @operation("logs", Power.READ)
 def _logs(service: Service, who: Grant, args: dict[str, Any]) -> Any:
-    """Return log text after a position, for one job or a whole run."""
+    """Return log text after a position, or a bounded tail/offset page for one job or run."""
     del who
     run = service.run(args.get("run", ""))
     job_id = find_job(run, args["job"]) if args.get("job") else None
     after = args.get("after", 0)
     rows = service.ledger.read_log(run.id, job_id, after)
-    return logs_view(run, rows, job_id=job_id, after=after)
+    return logs_view(
+        run,
+        rows,
+        job_id=job_id,
+        after=after,
+        tail=args.get("tail"),
+        offset=args.get("offset"),
+        max_bytes=int(args.get("max_bytes", 262_144)),
+    )
 
 
 @operation("metrics", Power.READ)
@@ -300,6 +355,7 @@ def _metrics_op(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     wanted_arm = args.get("arm")
     wanted_seed = args.get("seed")
     full = bool(args.get("full", False))
+    max_points = int(args["max_points"]) if args.get("max_points") is not None else None
     now = service.clock()
     with service.coordinator.lock:
         run = service.run(args.get("run", ""))
@@ -323,6 +379,7 @@ def _metrics_op(service: Service, who: Grant, args: dict[str, Any]) -> Any:
         wanted_metrics=wanted_metrics,
         wanted_group=wanted_group,
         full=full,
+        max_points=max_points,
     )
 
 
@@ -550,6 +607,35 @@ def _files(service: Service, who: Grant, args: dict[str, Any]) -> Any:
         ]
 
     return list_run_files(run, states, service.blobs)
+
+
+@operation("job_detail", Power.READ)
+def _job_detail(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Return full inspector detail for a single job, respecting confirm anti-peeking."""
+    max_points = max(10, min(int(args.get("max_points", 500)), 2000))
+    now = service.clock()
+    with service.coordinator.lock:
+        run = service.run(args.get("run", ""))
+        job_id = find_job(run, args["job"])
+        state = run.jobs[job_id]
+        hidden = run_hides(run)
+        note = service.coordinator.note(run.id)
+
+    metrics_payload = _metrics_op(
+        service,
+        who,
+        {"run": run.id, "job": state.job.id, "full": True, "max_points": max_points},
+    )
+    files = [] if hidden else collect_files_for_states([state], service.blobs)
+    return build_job_detail(
+        run,
+        state,
+        now,
+        note,
+        series=metrics_payload["series"],
+        files=files,
+        files_hidden=hidden,
+    )
 
 
 @operation("refresh_env", Power.ADMIN)

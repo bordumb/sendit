@@ -10,6 +10,7 @@ from statistics import fmean
 from typing import TYPE_CHECKING, Any
 
 from ..domain.ledger import EntryType
+from .live import downsample_points
 from .views import metric_hidden, scores_hidden, visible_live, visible_values
 
 if TYPE_CHECKING:
@@ -137,6 +138,7 @@ def _series_row(
     warning: dict[str, Any] | None,
     pts: list[dict[str, Any]] | None,
     full: bool,
+    max_points: int | None = None,
 ) -> dict[str, Any]:
     spark = list(spark_values or ([p["value"] for p in pts] if pts else [val]))
     row: dict[str, Any] = {
@@ -157,7 +159,12 @@ def _series_row(
         "warning": warning,
     }
     if full:
-        row["points"] = pts or [{"step": None, "time": state.ended_at, "value": val}]
+        raw_series = pts or [{"step": None, "time": state.ended_at, "value": val}]
+        row["points"] = (
+            downsample_points(raw_series, max_points)
+            if max_points is not None
+            else raw_series
+        )
     return row
 
 
@@ -172,6 +179,7 @@ def _job_metric_rows(
     wanted_metrics: AbstractSet[str],
     wanted_group: str | None,
     full: bool,
+    max_points: int | None = None,
 ) -> list[dict[str, Any]]:
     live = visible_live(run, state, now)
     latest: dict[str, float] = dict(live.get("latest") or {})
@@ -201,6 +209,7 @@ def _job_metric_rows(
                 warning=warn_map.get(name),
                 pts=full_by_metric.get(name),
                 full=full,
+                max_points=max_points,
             )
         )
     return rows
@@ -217,6 +226,7 @@ def build_metrics_view(
     wanted_metrics: AbstractSet[str] = frozenset(),
     wanted_group: str | None = None,
     full: bool = False,
+    max_points: int | None = None,
 ) -> dict[str, Any]:
     """Build the `metrics` operation payload for a run's selected job states."""
     specs = run.document.metrics
@@ -234,6 +244,7 @@ def build_metrics_view(
             wanted_metrics=wanted_metrics,
             wanted_group=wanted_group,
             full=full,
+            max_points=max_points,
         )
         for row in rows:
             series.append(row)

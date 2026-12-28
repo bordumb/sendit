@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from ..ports.storage import BlobStorePort
     from .state import JobState, RunState
 
-__all__ = ["list_run_files", "reusable_jobs"]
+__all__ = ["collect_files_for_states", "list_run_files", "reusable_jobs"]
 
 
 def _entry(
@@ -151,16 +151,28 @@ def _job_file_entries(state: JobState, blobs: BlobStorePort) -> list[dict[str, A
     return entries
 
 
+def collect_files_for_states(
+    states: Sequence[JobState],
+    blobs: BlobStorePort,
+) -> list[dict[str, Any]]:
+    """Collect read-only output records, trees, metrics logs, and checkpoints for selected jobs."""
+    entries: list[dict[str, Any]] = []
+    for state in states:
+        entries.extend(_job_file_entries(state, blobs))
+    return entries
+
+
 def list_run_files(
     run: RunState,
     states: Sequence[JobState],
     blobs: BlobStorePort,
 ) -> dict[str, Any]:
     """Collect read-only output records, trees, metrics logs, and checkpoints for a run."""
-    entries: list[dict[str, Any]] = []
-    for state in states:
-        entries.extend(_job_file_entries(state, blobs))
-    return {"run": run.id, "study": run.document.study.name, "files": entries}
+    return {
+        "run": run.id,
+        "study": run.document.study.name,
+        "files": collect_files_for_states(states, blobs),
+    }
 
 
 def reusable_jobs(

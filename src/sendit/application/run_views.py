@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..domain.ledger import EntryType
 from ..domain.wire import PROTOCOL
+from .dashboard import build_job_detail, build_machines, build_overview, slice_logs
 from .searching import trial_table
 from .views import run_detail, run_summary, scores_hidden, visible_live, visible_text
 
@@ -18,6 +19,9 @@ if TYPE_CHECKING:
     from .state import RunState
 
 __all__ = [
+    "build_job_detail",
+    "build_machines",
+    "build_overview",
     "entries_view",
     "hello_view",
     "logs_view",
@@ -65,10 +69,47 @@ def runs_view(
     now: float,
     limit: int,
     note_for: Callable[[str], str],
-) -> list[dict[str, Any]]:
-    """Build summary entries for the newest runs up to `limit`."""
-    newest = list(reversed(runs))[:limit]
-    return [run_summary(run, now, note_for(run.id)) for run in newest]
+    study: str | None = None,
+    status: str | None = None,
+    mode: str | None = None,
+    q: str | None = None,
+    offset: int = 0,
+    paged: bool = False,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Build summary entries for runs, newest first, with optional filtering and pagination."""
+    study_filter = (study or "").strip().lower()
+    status_filter = (status or "").strip().lower()
+    mode_filter = (mode or "").strip().lower()
+    q_filter = (q or "").strip().lower()
+    clamped_limit = max(1, min(int(limit), 500))
+    clamped_offset = max(0, int(offset))
+
+    matched: list[dict[str, Any]] = []
+    for run in reversed(runs):
+        state_label = "running" if run.active else (run.outcome or "done")
+        if study_filter and run.document.study.name.lower() != study_filter:
+            continue
+        if status_filter and state_label.lower() != status_filter:
+            continue
+        if mode_filter and run.mode.value.lower() != mode_filter:
+            continue
+        if (
+            q_filter
+            and q_filter not in run.id.lower()
+            and q_filter not in run.document.study.name.lower()
+        ):
+            continue
+        matched.append(run_summary(run, now, note_for(run.id)))
+
+    page = matched[clamped_offset : clamped_offset + clamped_limit]
+    if paged:
+        return {
+            "runs": page,
+            "total": len(matched),
+            "limit": clamped_limit,
+            "offset": clamped_offset,
+        }
+    return page
 
 
 def status_view(run: RunState, *, now: float, note: str) -> dict[str, Any]:
@@ -82,9 +123,36 @@ def logs_view(
     *,
     job_id: str | None,
     after: int,
+    tail: int | None = None,
+    offset: int | None = None,
+    max_bytes: int = 262_144,
 ) -> dict[str, Any]:
     """Build the filtered log lines and live events payload for a run or job."""
     keys = {state.job.id: state for state in run.jobs.values()}
+    events = [
+        {"job": state.job.key, **ev}
+        for state in run.jobs.values()
+        if job_id is None or state.job.id == job_id
+        for ev in visible_live(run, state).get("events", ())
+    ]
+    if tail is not None or offset is not None:
+        sliced = slice_logs(
+            rows,
+            run,
+            keys,
+            tail=tail,
+            offset=offset,
+            max_bytes=max_bytes,
+        )
+        return {
+            "run": run.id,
+            "after": rows[-1][0] if rows else after,
+            "active": run.active,
+            "scores_hidden": scores_hidden(run),
+            "lines": [],
+            "events": events,
+            **sliced,
+        }
     return {
         "run": run.id,
         "after": rows[-1][0] if rows else after,
@@ -97,12 +165,7 @@ def logs_view(
             }
             for _, job, attempt, text in rows
         ],
-        "events": [
-            {"job": state.job.key, **ev}
-            for state in run.jobs.values()
-            if job_id is None or state.job.id == job_id
-            for ev in visible_live(run, state).get("events", ())
-        ],
+        "events": events,
     }
 
 
