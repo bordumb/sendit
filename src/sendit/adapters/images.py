@@ -44,6 +44,21 @@ def compute_env_hash(base_image: str, python: str, lock_sha256: str) -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
+def bake_key(base: str, python: str, lock: Path, platform: str) -> str:
+    """Separate CPU architectures and uv project inputs even when a lock is identical."""
+    identity = file_sha256(lock)
+    if lock.name == "uv.lock":
+        identity += ":" + file_sha256(lock.with_name("pyproject.toml"))
+    if platform != "linux/amd64":
+        identity += ":" + platform
+    return compute_env_hash(base, python, identity)
+
+
+def exact_image(image: str) -> bool:
+    """Require a complete registry digest for automatic selection."""
+    return bool(re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", image))
+
+
 def render_baked_dockerfile(
     base_image: str,
     python: str,
@@ -93,7 +108,7 @@ def load_baked_images(home_root: Path) -> list[dict[str, Any]]:
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, list) else []
+        return [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
     except (OSError, ValueError):
         return []
 
@@ -128,6 +143,18 @@ def bake_image(
     lock_path = study_root / env.lock
     if not lock_path.is_file():
         raise FileNotFoundError(f"lock file not found: {lock_path}")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", lock_path.name):
+        raise ValueError("use a simple lock filename for baking")
+    if not re.fullmatch(r"[a-zA-Z0-9_.+-]+", env.python) or re.search(r"[\s'\"]",env.image):
+        raise ValueError("invalid build inputs")
+    dependencies = [lock_path]
+    if lock_path.name == "uv.lock":
+        dependencies.append(lock_path.with_name("pyproject.toml"))
+    for path in dependencies:
+        if not path.resolve().is_relative_to(study_root.resolve()) or path.is_symlink():
+            raise ValueError("image inputs must be regular files within the study")
+        if re.search(rb"https?://[^/\s]+@", path.read_bytes()):
+            raise ValueError("remove embedded registry credentials from dependency inputs")
 
     resolve = find_digest if lookup is None else lookup
     base_image = env.image
@@ -136,7 +163,8 @@ def bake_image(
         if resolved:
             base_image = resolved
     lock_sha256 = file_sha256(lock_path)
-    env_hash = compute_env_hash(base_image, env.python, lock_sha256)
+    env_hash = bake_key(base_image, env.python, lock_path, platform)
+    identity = {"python": env.python, "platform": platform, "source_image": env.image}
     repo = registry.rstrip("/")
     tag = f"{repo}:env-{env_hash}"
     warnings: list[str] = []
@@ -149,8 +177,9 @@ def bake_image(
         )
 
     existing = resolve(tag)
-    if existing and pinned(existing):
+    if existing and exact_image(existing):
         result = {
+            **identity, "published": exact_image(existing),
             "env_hash": env_hash,
             "lock_sha256": lock_sha256,
             "base_image": base_image,
@@ -203,11 +232,13 @@ def bake_image(
             detail = (done.stderr or done.stdout or "").strip()[-1000:]
             raise RuntimeError(f"image build failed (exit {done.returncode}): {detail}")
         baked = resolve(tag) if push else None
+        published = bool(baked and exact_image(baked))
         if not baked:
             matched = _DIGEST_RE.search(f"{done.stdout}\n{done.stderr}")
             baked = f"{repo}@{matched.group(0)}" if matched else tag
 
     result = {
+        **identity, "published": published,
         "env_hash": env_hash,
         "lock_sha256": lock_sha256,
         "base_image": base_image,
@@ -218,14 +249,16 @@ def bake_image(
         "baked_at": time.time(),
         "warnings": warnings,
     }
-    if home_root is not None:
+    if home_root is not None and push:
         record_baked_image(home_root, result)
     return result
 
 
 def find_digest(image: str) -> str | None:
     """Ask a public registry which digest a tag means now. Returns the full pinned name."""
-    name, _, tag = image.partition(":") if image.count(":") == 1 else image.rpartition(":")
+    name, _, tag = image.rpartition(":")
+    if not name or "/" in tag:
+        name, tag = image, "latest"
     first, _, rest = name.partition("/")
     if rest and ("." in first or ":" in first):
         host, path = first, rest

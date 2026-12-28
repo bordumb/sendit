@@ -22,11 +22,12 @@ from ...ports.nodes import (
     Offer,
     Protections,
 )
+from .. import base_images
 from ..agent.remote import AgentStart, Installer, Reach
 from .common import hard_stop_seconds
 
-IMAGE = "pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime"
-_CPU_IMAGE = "python:3.12-slim"
+IMAGE = base_images.KUBERNETES
+_CPU_IMAGE = base_images.KUBERNETES_CPU
 _LABEL = {"app.kubernetes.io/managed-by": "sendit"}
 _LEAVE = 'touch "$HOME/.sendit/leave"'
 _MAIN = 'until [ -e "${HOME:-/root}/.sendit/leave" ]; do sleep 2; done'

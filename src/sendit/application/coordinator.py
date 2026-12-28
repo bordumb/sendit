@@ -478,7 +478,7 @@ class RunKeeper:
                 self._retire(EntryType.NODE_REJECTED, node.name, "it took too long to start")
 
     def _welcome(self, node: NodeInfo, session: NodeSession, hello: AgentHello) -> None:
-        self._connected_at.setdefault(node.name, self._tools.clock())
+        node.connected_at = self._connected_at.setdefault(node.name, self._tools.clock())
         if not node.local and self.run.target.lease is not None and self.run.lease_ends is not None:
             session.do("renew", {"seconds": self.run.lease_ends - self._tools.clock()})
         names = self.run.document.secrets.names

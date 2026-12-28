@@ -69,7 +69,7 @@ def _study(client: Client, args: Mapping[str, Any]) -> Study:
 
 def _report(client: Client, args: Mapping[str, Any]) -> Report:
     study, target = _study(client, args), client.target(args.get("target"))
-    options = {"max_usd": args.get("max_usd"), "request_id": args.get("request_id")}
+    options: dict[str, Any] = {"max_usd": args.get("max_usd"), "request_id": args.get("request_id")}
     if args.get("search"):
         return client.plan_search(study, target, **options)
     if args.get("tune"):

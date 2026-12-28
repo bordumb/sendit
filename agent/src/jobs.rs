@@ -158,10 +158,12 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
     let began = clock::steady();
     let log_path = agent.dir.join("logs").join(format!("{}-{}.log", order.job_id, order.attempt));
     let mut waited = 0.0;
+    let mut artifact_seconds = 0.0;
     let mut metrics_log: Option<BlobSource> = None;
     let outcome = prepare(agent, order).and_then(|work| {
-        let result = wait_for_compiler(agent, order, handle, &mut waited)
-            .and_then(|leads| supervise(agent, order, handle, &work, &log_path, leads));
+        let result = wait_for_compiler(agent, order, handle, &mut waited).and_then(|leads| {
+            supervise(agent, order, handle, &work, &log_path, leads, &mut artifact_seconds)
+        });
         if let Some(group) = &order.compile_group {
             let name = (order.job_id.clone(), order.attempt);
             if result.is_ok() {
@@ -187,6 +189,7 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
         "gpu_percent": handle.mean_busy(),
         "gpus": order.gpus.len(),
         "compile_wait": waited,
+        "artifact_seconds": artifact_seconds,
     });
     if let Some(mlog) = &metrics_log {
         let _ = agent.blobs.publish(mlog, job, &|| agent.expired());
@@ -487,6 +490,7 @@ fn supervise(
     work: &Work,
     log_path: &Path,
     compiles: bool,
+    artifact_seconds: &mut f64,
 ) -> Outcome {
     let job = (order.job_id.as_str(), order.attempt);
     let local = machine_problem("could not start Python");
@@ -553,7 +557,10 @@ fn supervise(
     drop(tell);
     let _ = uploader.join();
     let result = ended?;
-    save_outputs(agent, order, work, result)
+    let start = clock::steady();
+    let saved = save_outputs(agent, order, work, result);
+    *artifact_seconds = clock::steady() - start;
+    saved
 }
 
 #[allow(clippy::too_many_arguments)]

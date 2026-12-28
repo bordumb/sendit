@@ -256,6 +256,7 @@ def job_view(run: RunState, state: JobState, now: float | None = None) -> dict[s
         "key": state.job.key,
         "id": state.job.id,
         "stage": state.job.stage,
+        "kind": state.job.kind.value,
         "arm": state.job.arm,
         "seed": state.job.seed,
         "status": state.status.value,
@@ -300,7 +301,7 @@ def _node_cuda(node: NodeInfo) -> str | None:
     return None
 
 
-def node_view(node: NodeInfo) -> dict[str, Any]:
+def node_view(node: NodeInfo, now: float | None = None) -> dict[str, Any]:
     """Return one machine's safe, plain-JSON summary view."""
     out: dict[str, Any] = {
         "name": node.name,
@@ -321,6 +322,10 @@ def node_view(node: NodeInfo) -> dict[str, Any]:
         "reason": node.reason,
         "no_stock": node.no_stock,
     }
+    if now is not None and node.status.value == "requested":
+        out["startup_phase"] = "provisioning" if node.connected_at is None else "preparing"
+        start = node.requested_at if node.connected_at is None else node.connected_at
+        out["phase_seconds"] = max(0, int(now - start))
     if node.live:
         out["live"] = dict(node.live)
     return out
@@ -331,7 +336,14 @@ def run_detail(run: RunState, now: float, note: str = "") -> dict[str, Any]:
     detail = {
         **run_summary(run, now, note),
         "job_list": [job_view(run, state, now) for state in run.jobs.values()],
-        "machines": [node_view(node) for node in run.nodes.values()],
+        "machines": [node_view(node, now) for node in run.nodes.values()],
+        "environment": {
+            "lock_sha256": run.submission.environment.lock_sha256 if run.submission.environment else None,
+            "python": run.document.environment.python,
+            "image": run.document.environment.image,
+            "baked": bool(run.document.environment.baked_image),
+            "volume": bool(run.target.cache and run.target.cache.volume_id),
+        },
         "target": run.target.model_dump(mode="json", exclude_defaults=True),
     }
     if run.document.metrics:

@@ -27,7 +27,7 @@ from .report import build, make_case, verify
 from .state import JobStatus, blob
 from .submission import EnvironmentBuild, Submission
 from .tuning import tuning_jobs
-from .versions import count_test_touches, study_versions_from_entries
+from .versions import VersionIndex, count_test_touches
 
 
 def history_of(service: Service, study: str) -> History:
@@ -401,13 +401,14 @@ def _versions(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     del who
     study = args["study"]
     entries = list(service.ledger.entries())
-    history = History.read(study, entries)
-    versions = [item.view() for item in study_versions_from_entries(study, entries)]
+    index = VersionIndex(entries, [study])
+    history = index.histories[study]
+    versions = [item.view() for item in index.versions(study)]
     latest = next(reversed(history.runs.values()), None)
     return {
         "study": study,
         "versions": versions,
-        "test_touches": count_test_touches(study, entries),
+        "test_touches": index.touches(study),
         "follows": latest.document.study.follows if latest else None,
         "tags": list(latest.document.study.tags) if latest else [],
     }
@@ -418,11 +419,10 @@ def _catalog(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     """Summarize every study in the ledger: latest version, kind, status, touches, and results."""
     del who, args
     entries = list(service.ledger.entries())
-    studies = sorted({entry.study for entry in entries if entry.study})
+    index = VersionIndex(entries)
     rows = []
-    for study in studies:
-        history = History.read(study, entries)
-        versions = study_versions_from_entries(study, entries)
+    for study, history in index.histories.items():
+        versions = index.versions(study)
         latest_ver = versions[-1] if versions else None
         latest_run = next(reversed(history.runs.values()), None)
         rows.append(
@@ -435,7 +435,7 @@ def _catalog(service: Service, who: Grant, args: dict[str, Any]) -> Any:
                         latest_run.outcome if latest_run else "new"
                     )
                 ),
-                "test_touches": count_test_touches(study, entries),
+                "test_touches": index.touches(study),
                 "result": latest_ver.result_summary if latest_ver else "",
                 "runs": len(history.runs),
                 "real_runs": sum(len(v.runs) for v in versions),

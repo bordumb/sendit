@@ -18,13 +18,14 @@ from ...ports.nodes import (
     Offer,
     Protections,
 )
+from .. import base_images
 from ..agent.remote import AgentStart, Installer, Reach
 from ..files import write_atomic
 from ..fly import ENDPOINT, EXTRA_GB_HOUR, REGIONS, SIZES, FlyApi
 from ..http import ApiError
 from .common import hard_stop_seconds
 
-IMAGE = "python:3.12"
+IMAGE = base_images.FLY
 # With `auto_destroy`, Fly.io deletes the machine when this process ends.
 _MAIN = (
     'until [ -e "$HOME/.sendit/leave" ] || [ "$(date +%s)" -ge "$SENDIT_HARD_STOP" ]; '

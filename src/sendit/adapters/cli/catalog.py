@@ -9,8 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ...application.history import History
-from ...application.versions import count_test_touches, study_versions_from_entries
+from ...application.versions import VersionIndex
 from ...domain.ledger import Entry
 from ..config import FILE
 from ..files import write_atomic
@@ -72,16 +71,14 @@ def collect_catalog(workspace: Path, *, tag: str | None = None) -> list[dict[str
     """Build the full experiment catalog by merging disk folders with the ledger."""
     entries = _ledger_entries(workspace)
     disk = _disk_metadata(workspace)
-    ledger_studies = sorted({entry.study for entry in entries if entry.study})
-    all_studies = sorted(set(disk) | set(ledger_studies))
+    index = VersionIndex(entries, disk)
     follows_override = {
         name: meta["follows"] for name, meta in disk.items() if meta.get("follows")
     }
 
     rows: list[dict[str, Any]] = []
-    for study in all_studies:
-        history = History.read(study, entries)
-        versions = study_versions_from_entries(study, entries)
+    for study, history in index.histories.items():
+        versions = index.versions(study)
         latest_ver = versions[-1] if versions else None
         latest_run = next(reversed(history.runs.values()), None)
         meta = disk.get(study, {})
@@ -93,10 +90,8 @@ def collect_catalog(workspace: Path, *, tag: str | None = None) -> list[dict[str
         follows = meta.get("follows") or (
             latest_run.document.study.follows if latest_run else None
         )
-        if tag is not None and tag.strip().lower() not in [t.lower() for t in tags]:
-            continue
 
-        touches = count_test_touches(study, entries, follows_override=follows_override)
+        touches = index.touches(study, follows_override)
         number, short_name = _split_study_name(study)
         if latest_ver is not None:
             status = latest_ver.status
@@ -133,7 +128,15 @@ def collect_catalog(workspace: Path, *, tag: str | None = None) -> list[dict[str
                 "hardware_mixed": bool(latest_ver and latest_ver.hardware.mixed),
             }
         )
-    return rows
+    return filter_rows(rows, tag)
+
+
+def filter_rows(rows: list[dict[str, Any]], tag: str | None) -> list[dict[str, Any]]:
+    """Select display rows without narrowing the workspace index."""
+    if tag is None:
+        return rows
+    key = tag.strip().lower()
+    return [row for row in rows if any(t.lower() == key for t in row["tags"])]
 
 
 def format_touches(touches: dict[str, Any]) -> str:
@@ -178,9 +181,10 @@ def render_index(rows: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_index(workspace: Path) -> Path:
+def write_index(workspace: Path, rows: list[dict[str, Any]] | None = None) -> Path:
     """Regenerate `experiments/INDEX.md` atomically from the workspace and ledger."""
-    rows = collect_catalog(workspace)
+    if rows is None:
+        rows = collect_catalog(workspace)
     target = workspace / INDEX_FILE
     write_atomic(target, render_index(rows).encode())
     return target
@@ -242,8 +246,9 @@ def inspect_versions(
             else:
                 raise
 
-    versions = study_versions_from_entries(study, entries)
-    history = History.read(study, entries)
+    index = VersionIndex(entries, [study])
+    versions = index.versions(study)
+    history = index.histories[study]
     latest_run = next(reversed(history.runs.values()), None)
     if not tags and latest_run is not None:
         tags = list(latest_run.document.study.tags)
@@ -251,7 +256,7 @@ def inspect_versions(
         follows = latest_run.document.study.follows
     if follows:
         follows_override[study] = follows
-    touches = count_test_touches(study, entries, follows_override=follows_override)
+    touches = index.touches(study, follows_override)
     return {
         "study": study,
         "tags": tags,

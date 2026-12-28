@@ -71,6 +71,12 @@ Choose a target file with `--target targets/NAME.toml`:
 
 `sendit plan` shows jobs, cost and protections, and spends nothing. `sendit doctor` checks your credentials.
 
+## Faster exploration
+
+Run `sendit pipeline` in an experiment to practice locally, check the target, verify a smoke run and decide whether to advance. For a rented target, `sendit pipeline --target runpod --max-usd 5` caps both launches together. Use `sendit profile --last 20` to see where recent runs spent time and money.
+
+See [workflow options, trusted verification hooks and image reuse](docs/spec/0007_optimizations.md#usage).
+
 ## From idea to claim
 
 1. `sendit run study.toml --tune` tunes every method equally

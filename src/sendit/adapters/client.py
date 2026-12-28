@@ -29,7 +29,7 @@ from ..domain.placement import NodeShape
 from ..domain.primitives import format_duration, tuples
 from ..domain.study import Mode, StudyDocument
 from ..domain.target import Target
-from . import search
+from . import environments, search
 from .anchors import open_anchor
 from .config import ConfigError, Settings, load_settings, load_study, load_target
 from .connect import Connection, connect
@@ -81,6 +81,7 @@ class Report:
     offers: dict[str, Any]
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    environment: dict[str, Any] = field(default_factory=dict)
 
     @property
     def paid(self) -> bool:
@@ -105,6 +106,8 @@ class Report:
         lease = target.lease
         found: list[tuple[str, str]] = [("Study", self.submission.document.study.name)]
         found.append(("Mode", self.submission.mode.value))
+        if self.environment:
+            found.append(("Environment", environments.describe(self.environment)))
         node, cast = target.node, self.forecast
         gpus = f"{cast.gpus} {node.gpu or 'GPU'}" if cast.gpus else node.size or "CPU only"
         size = f" ({node.gpu_memory_gb:g} GB)" if cast.gpus and node.gpu_memory_gb else ""
@@ -202,6 +205,7 @@ class Report:
             "protections": self.offers["protections"],
             "problems": self.problems,
             "warnings": self.warnings,
+            "environment": self.environment,
         }
 
     def _jobs(self) -> tuple[Job, ...]:
@@ -270,11 +274,21 @@ class Client:
         *,
         max_usd: float | None = None,
         request_id: str | None = None,
+        auto_image: bool = True,
         **more: Any,
     ) -> Report:
         """Work out what a run would do. Spends nothing."""
+        document = study.document
+        eligible = (selection.mode is Mode.EXPLORE or more.get("purpose") == "smoke")
+        info = environments.inspect_environment(
+            study.root, self.settings.project, document, target,
+            automatic=auto_image and eligible and not more.get("jobs"),
+        )
+        if info["selected"]:
+            env = document.environment.model_copy(update={"baked_image": info["selected"]})
+            document = document.model_copy(update={"environment": env})
         submission = build_submission(
-            study.document,
+            document,
             study.root,
             target,
             selection,
@@ -286,7 +300,9 @@ class Client:
             sealed=self.sealed(study.document),
             **more,
         )
-        return self.report(submission)
+        result = self.report(submission)
+        result.environment = info
+        return result
 
     def report(self, submission: Submission) -> Report:
         """Check a submission against stock, prices, time and budget."""

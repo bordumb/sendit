@@ -178,9 +178,10 @@ def environment_digest(environment: Environment, project_root: Path) -> str:
         if not path.is_file():
             raise FileNotFoundError(f"lock file {environment.lock} does not exist")
         lock = sha256_bytes(path.read_bytes())
-    return canonical_digest(
-        {"python": environment.python, "lock": lock, "image": environment.image}
-    )
+    identity = {"python": environment.python, "lock": lock, "image": environment.image}
+    if environment.baked_image:
+        identity["baked_image"] = environment.baked_image
+    return canonical_digest(identity)
 
 
 def file_sha256(path: Path) -> str:

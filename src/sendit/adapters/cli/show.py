@@ -105,6 +105,10 @@ def run_line(run: dict[str, Any]) -> str:
     if run["budget_usd"] is not None:
         parts.append(f"${run['spent_usd']:.2f} of ${run['budget_usd']:.2f} spent")
     if run.get("active"):
+        for node in run.get("machines", []):
+            if phase := node.get("startup_phase"):
+                seconds = node["phase_seconds"]
+                parts.append(f"{node['name']} {phase} {seconds // 10 * 10}s")
         burn = float(run.get("burn_rate_usd_hr") or 0.0)
         if burn > 0:
             parts.append(f"${burn:.2f}/h")

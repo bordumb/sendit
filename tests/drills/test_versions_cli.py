@@ -182,3 +182,44 @@ def test_compare_frozen_version_test_touches_and_lineage_inheritance(repo: Path,
     assert by_study["00001_slot-cmp"]["test_touches"]["total"] == 1
     assert by_study["00002_slot-cmp-next"]["test_touches"]["total"] == 1
     assert "1 (0+1)" in (repo / "experiments/INDEX.md").read_text()
+
+def test_pipeline_smoke_gate_replay_and_profile(repo, capsys, monkeypatch):
+    code, made = ask(capsys, "new", "workflow")
+    assert code == 0
+    monkeypatch.chdir(made["folder"])
+    root = Path.cwd()
+    study = (root / "study.toml").read_bytes()
+    config = root / "checks.toml"
+    script = root / "check.py"
+    script.write_text(
+        "from pathlib import Path\nimport sys\n"
+        "assert any(Path(sys.argv[1]).rglob('record.json'))\n"
+        "print('verified', sys.argv[2])\n"
+    )
+    cmd = '["python3", "check.py", "{artifacts}", "{run}"]'
+    config.write_text(f'verify = {cmd}\nsmoke_gate = ["python3", "-c", "exit(1)"]')
+    code, failed = ask(capsys, "pipeline", "--config", str(config))
+    assert code == 3, failed
+    assert "smoke_gate" in failed["error"]["message"]
+    receipt = next(root.glob("exports/workflows/*/receipt.json"))
+    old = json.loads(receipt.read_text())
+    assert old["phases"][-1]["status"] == "failed"
+    assert set(old["runs"]) == {"practice", "smoke"}
+    config.write_text("\n".join(f"{key} = {cmd}" for key in ("verify","smoke_gate","replay","analyze","review")))
+    code, result = ask(capsys, "pipeline", "--config", str(config))
+    assert code == 0, result
+    assert result["decision"] == "review gate passed"
+    assert (root / "study.toml").read_bytes() == study
+    assert "main" in result["runs"]
+    assert json.loads(receipt.read_text()) == old
+    code, replay = ask(capsys, "pipeline", "--verify-run", result["runs"]["main"], "--config", str(config))
+    assert code == 0, replay
+    assert replay["runs"] == {"existing": result["runs"]["main"]}
+    assert replay["receipt"] != result["receipt"]
+    code, profile = ask(capsys, "profile", "--last", "5")
+    assert code == 0, profile
+    assert len(profile["runs"]) == 5
+    assert profile["phases"]["verification"]["seconds"] > 0
+    assert profile["phases"]["artifact_transfer"]["seconds"] > 0
+    assert profile["phases"]["training"]["seconds"] > 0
+    assert profile["spent_usd"] == 0

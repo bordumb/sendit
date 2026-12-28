@@ -393,19 +393,6 @@ def _result_summary(runs: Sequence[RunState]) -> str:
     return f"{first}={fmean(metric_values[first]):.4g}"
 
 
-def _run_version_map(entries: Iterable[Entry]) -> dict[str, tuple[str, int]]:
-    """Map every real `run_id` across all studies to `(study, version_number)`."""
-    all_entries = list(entries)
-    studies = sorted({entry.study for entry in all_entries if entry.study})
-    mapping: dict[str, tuple[str, int]] = {}
-    for study in studies:
-        history = History.read(study, all_entries)
-        for info in study_versions(history):
-            for run_id in info.runs:
-                mapping[run_id] = (study, info.number)
-    return mapping
-
-
 def study_versions(
     history: History,
     run_versions: Mapping[str, tuple[str, int]] | None = None,
@@ -479,10 +466,68 @@ def study_versions(
     return found
 
 
+class VersionIndex:
+    """Histories and version summaries scoped to one complete ledger snapshot."""
+
+    def __init__(self, entries: Sequence[Entry], extra: Iterable[str] = ()) -> None:
+        """Fold all studies once, retaining cross-study data reads and reuse provenance."""
+        studies = sorted({e.study for e in entries if e.study}.union(extra))
+        self.histories = {name: History.read(name, entries) for name in studies}
+        self.defaults = {name: study_versions(h) for name, h in self.histories.items()}
+        self.run_map = {
+            run: (name, info.number)
+            for name, summaries in self.defaults.items()
+            for info in summaries
+            for run in info.runs
+        }
+        self.parents = {}
+        for name, history in self.histories.items():
+            latest = next(reversed(history.runs.values()), None)
+            self.parents[name] = latest.document.study.follows if latest else None
+
+    def versions(self, study: str) -> list[VersionInfo]:
+        """Resolve reuse sources against all runs, including other studies."""
+        return study_versions(self.histories[study], self.run_map)
+
+    def touches(
+        self, study: str, overrides: Mapping[str, str | None] | None = None
+    ) -> dict[str, Any]:
+        """Count touches through the pinned, cycle-safe lineage."""
+        def parent_of(name: str) -> str | None:
+            ref = overrides.get(name) if overrides else None
+            return self.parents.get(name) if ref is None else ref
+
+        chain: list[str] = []
+        inherited = 0
+        seen: set[str] = {study}
+        cursor = parent_of(study)
+        while cursor:
+            parent, pinned_ver = parse_lineage_ref(cursor)
+            if not parent or parent in seen:
+                break
+            seen.add(parent)
+            chain.append(parent)
+            parent_vers = self.defaults.get(parent, [])
+            inherited += sum(
+                info.touched_test
+                for info in parent_vers
+                if pinned_ver is None or info.number <= pinned_ver
+            )
+            cursor = parent_of(parent)
+
+        own = sum(info.touched_test for info in self.defaults.get(study, []))
+        return {
+            "own": own,
+            "inherited": inherited,
+            "total": own + inherited,
+            "lineage": chain,
+        }
+
+
+
 def study_versions_from_entries(study: str, entries: Sequence[Entry]) -> list[VersionInfo]:
     """Compute versions for one study with cross-study reuse provenance resolved."""
-    run_map = _run_version_map(entries)
-    return study_versions(History.read(study, entries), run_map)
+    return VersionIndex(entries, [study]).versions(study)
 
 
 def count_test_touches(
@@ -490,50 +535,12 @@ def count_test_touches(
     entries: Sequence[Entry],
     follows_override: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
-    """Count sealed/test dataset touches for `study` and across its `--from` lineage."""
-    studies = sorted({entry.study for entry in entries if entry.study} | {study})
-    histories = {name: History.read(name, entries) for name in studies}
-    follows_map: dict[str, str | None] = {}
-    for name, history in histories.items():
-        latest = next(reversed(history.runs.values()), None)
-        follows_map[name] = latest.document.study.follows if latest else None
-    if follows_override:
-        for name, ref in follows_override.items():
-            if ref is not None:
-                follows_map[name] = ref
-
-    versions_by_study: dict[str, list[VersionInfo]] = {
-        name: study_versions(histories[name]) for name in studies
-    }
-
-    chain: list[str] = []
-    inherited = 0
-    seen: set[str] = {study}
-    cursor = follows_map.get(study)
-    while cursor:
-        parent, pinned_ver = parse_lineage_ref(cursor)
-        if not parent or parent in seen:
-            break
-        seen.add(parent)
-        chain.append(parent)
-        parent_vers = versions_by_study.get(parent, [])
-        inherited += sum(
-            info.touched_test
-            for info in parent_vers
-            if pinned_ver is None or info.number <= pinned_ver
-        )
-        cursor = follows_map.get(parent)
-
-    own = sum(info.touched_test for info in versions_by_study.get(study, []))
-    return {
-        "own": own,
-        "inherited": inherited,
-        "total": own + inherited,
-        "lineage": chain,
-    }
+    """Count sealed/test dataset touches across the study's lineage."""
+    return VersionIndex(entries, [study]).touches(study, follows_override)
 
 
 __all__ = [
+    "VersionIndex",
     "HardwareAudit",
     "VersionFingerprint",
     "VersionInfo",

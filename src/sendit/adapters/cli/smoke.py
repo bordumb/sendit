@@ -12,7 +12,7 @@ from ...domain.target import Target
 from ..client import Client, Report, Study
 
 
-def plan_smoke(client: Client, study: Study, target: Target, max_usd: float | None) -> Report:
+def plan_smoke(client: Client, study: Study, target: Target, max_usd: float | None, *, auto_image: bool = True) -> Report:
     """Plan one small seed of one representative arm on one real machine, alone on its GPU.
 
     Uses `[smoke]` overrides when present (so GPU smoke tests can keep real model dimensions
@@ -75,6 +75,8 @@ def plan_smoke(client: Client, study: Study, target: Target, max_usd: float | No
     alone = study.document.model_copy(update=doc_updates)
     quick = Study(study.path, study.root, alone)
     selection = Selection(mode=Mode.PRACTICE, seeds=seeds, arms=arms)
+    if not auto_image:
+        return client.plan(quick, small, selection, max_usd=max_usd, purpose="smoke", auto_image=False)
     return client.plan(quick, small, selection, max_usd=max_usd, purpose="smoke")
 
 

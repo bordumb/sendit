@@ -32,6 +32,7 @@ from .commits import CommitStore, read_tree
 from .coordinator import Coordinator, RefusedError, commit_space
 from .dashboard import build_job_detail, build_machines, build_overview, slice_logs
 from .live import downsample_points
+from .profiling import ATTEMPTS, profile_run
 from .reaper import Reaper, provider_key
 from .searching import trial_table
 from .state import JobState, RunState, blob
@@ -292,6 +293,21 @@ def _runs(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     if paged:
         return {"runs": page, "total": len(matched), "limit": limit, "offset": offset}
     return page
+
+
+@operation("profile", Power.READ)
+def _profile(service: Service, who: Grant, args: dict[str, Any]) -> Any:
+    """Return recent timing summaries without any model outputs or log contents."""
+    del who
+    limit = max(1, min(int(args.get("limit", 20)), 500))
+    with service.coordinator.lock:
+        selected = list(service.coordinator.runs.values())[-limit:]
+    rows = []
+    for run in reversed(selected):
+        entries = list(service.ledger.entries(run=run.id, types=ATTEMPTS))
+        with service.coordinator.lock:
+            rows.append(profile_run(run, entries, service.clock()))
+    return rows
 
 
 @operation("overview", Power.READ)

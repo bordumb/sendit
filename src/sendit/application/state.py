@@ -93,6 +93,7 @@ class NodeInfo:
     local: bool = False
     boot_seconds: float | None = None
     prepare_seconds: float | None = None
+    connected_at: float | None = None
     ready_at: float | None = None
     live: dict[str, Any] = field(default_factory=dict)
 

@@ -30,6 +30,7 @@ from ...ports.nodes import (
     Offer,
     Protections,
 )
+from .. import base_images
 from ..agent.remote import AgentStart, Installer, Reach, make_key, ssh_reach
 from ..dotenv import read_dotenv
 from ..http import ApiError, JsonApi
@@ -37,7 +38,7 @@ from ..secrets import CredentialError
 from .common import hard_stop_seconds
 
 ENDPOINT = "https://api.runpod.io/v2"
-IMAGE = "runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404"
+IMAGE = base_images.RUNPOD
 GPUS = {
     "RTX3090": "NVIDIA GeForce RTX 3090",
     "RTX4090": "NVIDIA GeForce RTX 4090",

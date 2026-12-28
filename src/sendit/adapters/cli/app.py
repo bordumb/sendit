@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import sys
+import time
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
@@ -29,6 +30,7 @@ from ..config import ConfigError
 from ..hosts.manage import HostManager, NoCoordinatorError
 from ..secrets import CredentialError
 from . import catalog, connect, coordinator, rigor, show
+from .profile import record_time
 from .workspace import Template, add, find_workspace
 
 app = typer.Typer(
@@ -202,9 +204,10 @@ def list_experiments(
 ) -> None:
     """List experiments with versions, kind, status, test touches, results, and refresh INDEX.md."""
     workspace = (into or find_workspace(Path())).resolve()
+    rows = catalog.collect_catalog(workspace)
     if workspace.is_dir():
-        catalog.write_index(workspace)
-    rows = catalog.collect_catalog(workspace, tag=tag)
+        catalog.write_index(workspace, rows)
+    rows = catalog.filter_rows(rows, tag)
     if json_:
         show.data(rows)
         return
@@ -320,7 +323,7 @@ def plan(
     seeds: Seeds = None,
     arm: Arms = None,
     no_cache: Annotated[
-        bool, typer.Option("--no-cache", help="Ignore target [cache] volume/datacenter constraints")
+        bool, typer.Option("--no-cache", help="Disable automatic images and ignore target cache volume constraints")
     ] = False,
     json_: Json = False,
 ) -> None:
@@ -335,7 +338,7 @@ def plan(
             report = client.plan_confirm(loaded, chosen)
         else:
             selection = Selection(mode=mode, seeds=seed_list(seeds), arms=split(arm))
-            report = client.plan(loaded, chosen, selection)
+            report = client.plan(loaded, chosen, selection, auto_image=not no_cache)
     if json_:
         show.data(report.view())
     else:
@@ -361,7 +364,7 @@ def run_command(
     ] = None,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before spending")] = False,
     no_cache: Annotated[
-        bool, typer.Option("--no-cache", help="Ignore target [cache] volume/datacenter constraints")
+        bool, typer.Option("--no-cache", help="Disable automatic images and ignore target cache volume constraints")
     ] = False,
     json_: Json = False,
 ) -> int:
@@ -382,10 +385,8 @@ def run_command(
             report = client.plan_confirm(loaded, chosen, **options)
         else:
             selection = Selection(mode=mode, seeds=seed_list(seeds), arms=split(arm))
-            report = client.plan(loaded, chosen, selection, **options)
-        code = launch(client, report, detach=detach, max_usd=max_usd, yes=yes, json_=json_)
-    catalog.refresh_index(study.parent)
-    return code
+            report = client.plan(loaded, chosen, selection, auto_image=not no_cache, **options)
+        return launch(client, report, detach=detach, max_usd=max_usd, yes=yes, json_=json_, refresh=study.parent)
 
 
 @app.command()
@@ -443,6 +444,7 @@ def launch(
     yes: bool,
     json_: bool,
     quiet: bool = False,
+    refresh: Path | None = None,
 ) -> int:
     """Check, ask before spending, start, and follow unless told to leave."""
     if not json_:
@@ -457,9 +459,15 @@ def launch(
             show.data({"run": run_id, "ceiling_usd": report.ceiling_usd})
         else:
             show.say(f"Started {run_id}. Watch it with: sendit attach {run_id}")
-        return 0
-    show.say(f"Started {run_id}. It carries on if you close this window")
-    return follow(client, run_id, json_=json_, quiet=quiet)
+        code = 0
+    else:
+        show.say(f"Started {run_id}. It carries on if you close this window")
+        code = follow(client, run_id, json_=json_, quiet=quiet)
+    if refresh is not None:
+        start = time.monotonic()
+        catalog.refresh_index(refresh)
+        record_time(refresh, run_id, "catalog", start)
+    return code
 
 
 def agree_to_spend(report: Report, *, max_usd: float | None, yes: bool) -> None:
@@ -509,6 +517,7 @@ def follow(client: Client, run_id: str, *, json_: bool = False, quiet: bool = Fa
 
 @app.command()
 def smoke(
+    no_cache: Annotated[bool, typer.Option("--no-cache")] = False,
     study: StudyFile = Path("study.toml"),
     target: TargetName = None,
     max_usd: Annotated[float | None, typer.Option(help="Never spend more than this")] = None,
@@ -520,7 +529,9 @@ def smoke(
 
     with Client(study.parent) as client:
         chosen_target = client.target(target)
-        report = plan_smoke(client, Study.load(study), chosen_target, max_usd)
+        if no_cache:
+            chosen_target = chosen_target.model_copy(update={"cache": None})
+        report = plan_smoke(client, Study.load(study), chosen_target, max_usd, auto_image=not no_cache)
         code = launch(
             client, report, detach=False, max_usd=max_usd, yes=yes, json_=json_, quiet=json_
         )
@@ -533,6 +544,59 @@ def smoke(
         for text in found["advice"]:
             show.say(text)
     return code
+
+
+@app.command("pipeline")
+def pipeline_command(
+    target: TargetName = None,
+    max_usd: Annotated[float | None, typer.Option(help="Combined smoke and main budget")] = None,
+    config: Annotated[Path | None, typer.Option(help="Trusted local TOML checks")] = None,
+    approve_smoke: Annotated[bool, typer.Option("--approve-smoke", help="Advance after all configured checks pass")] = False,
+    verify_run: Annotated[str | None, typer.Option(help="Only verify an existing run ID")] = None,
+    no_cache: Annotated[bool, typer.Option("--no-cache")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Accept spending within the cap")] = False,
+    json_: Json = False,
+) -> None:
+    """Practice, plan, verify smoke, run and review one exploratory study."""
+    from .evidence import Checks, Journal
+    from .pipeline import pipeline
+
+    checks = Checks.load(config)
+    study = Study.load("study.toml")
+    journal = Journal(study.root)
+    def consent(report: Report) -> None:
+        agree_to_spend(report, max_usd=report.submission.max_usd, yes=yes)
+
+    try:
+        with Client() as client:
+            need_coordinator(client)
+            pipeline(
+                client, study, target, checks, journal, limit=max_usd, approve_smoke=approve_smoke,
+                verify_run=verify_run, no_cache=no_cache, consent=consent,
+            )
+    except BaseException:
+        show.warn(f"Workflow stopped. Inspect {journal.path}")
+        raise
+    if json_:
+        show.data(journal.data)
+    else:
+        show.say(f"Research decision — {journal.data['decision']}")
+
+
+@app.command("profile")
+def profile_command(
+    last: Annotated[int, typer.Option(min=1, max=500, help="Most recent runs")] = 20,
+    json_: Json = False,
+) -> None:
+    """Show workflow time, estimated costs and startup comparisons."""
+    from .profile import display, profile
+
+    with Client() as client:
+        report = profile(client, last)
+    if json_:
+        show.data(report)
+    else:
+        display(report)
 
 
 # Watching
@@ -832,6 +896,7 @@ def files(
                     sys.stdout.write("\n")
             return
         if out is not None:
+            start = time.monotonic()
             dest_root = out.resolve()
             dest_root.mkdir(parents=True, exist_ok=True)
             copied: list[str] = []
@@ -847,6 +912,7 @@ def files(
                 )
                 client.connection.files.fetch(item["sha256"], target)
                 copied.append(str(target))
+            record_time(Path.cwd(), found["run"], "export", start)
             if json_:
                 show.data({"run": found["run"], "out": str(dest_root), "copied": copied})
             else:
@@ -968,6 +1034,7 @@ image_app = typer.Typer(
 
 @image_app.command("bake")
 def image_bake(
+    target: TargetName = None,
     study: StudyFile = Path("study.toml"),
     registry: Annotated[
         str, typer.Option("--registry", help="Container registry repository (e.g. ghcr.io/user/sendit-envs)")
@@ -981,6 +1048,7 @@ def image_bake(
     json_: Json = False,
 ) -> None:
     """Build or reuse a deterministic pre-baked container image for a study's lockfile."""
+    from ..base_images import base_image
     from ..config import load_settings
     from ..home import Home
     from ..images import bake_image
@@ -990,9 +1058,15 @@ def image_bake(
     loaded = Study.load(study)
     settings = load_settings(study.parent)
     home = Home.default(settings.project)
+    document = loaded.document
+    if target is not None:
+        with Client(study.parent) as client:
+            base = base_image(client.target(target), document.environment.image)
+        env = document.environment.model_copy(update={"image": base})
+        document = document.model_copy(update={"environment": env})
     result = bake_image(
         loaded.root,
-        loaded.document,
+        document,
         registry.strip(),
         home_root=home.root,
         builder=builder,
