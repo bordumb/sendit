@@ -43,11 +43,11 @@ TARGET = """
 backend = "fly"
 nodes = 2
 [node]
-size = "performance-2x"
+size = "performance-8x"
 [lease]
 length = "1h"
 max_budget_usd = 1.0
-max_hourly_usd_per_node = 0.1
+max_hourly_usd_per_node = 0.5
 """
 APP = "sendit-me-project"
 
