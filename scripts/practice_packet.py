@@ -148,6 +148,16 @@ def execute(template: Path, status: Path, files: Path, out: Path, *, verify: boo
     ):
         raise ValueError("use a fresh local output path")
     pinned = build(template, status, files)
+    check_bound(pinned, out, verify=verify)
+    if pinned != build(template, status, files):
+        raise ValueError("practice inputs, checks or source file set changed")
+    print(
+        f"Local evidence verified at {out.resolve() / 'review'}. Scientific review remains unassessed."
+    )
+
+
+def check_bound(pinned: dict, out: Path, *, verify: bool) -> None:
+    """Execute or verify one phase against its original manifest."""
     config = out / "bound.json"
     folder = (out / "review").absolute()
     if not verify:
@@ -156,10 +166,9 @@ def execute(template: Path, status: Path, files: Path, out: Path, *, verify: boo
             json.dump(pinned, stream, indent=2, sort_keys=False)
         if not asyncio.run(launch.run(config, launch.load(config), folder)):
             raise ValueError(f"checks failed, see {folder}")
-    if read_json(local(config)) != build(template, status, files):
+    if read_json(local(config)) != pinned:
         raise ValueError("practice inputs, checks or source file set changed")
     launch.verify(config, launch.load(config), folder)
-    print(f"Local evidence verified at {folder}. Scientific review remains unassessed.")
 
 
 if __name__ == "__main__":

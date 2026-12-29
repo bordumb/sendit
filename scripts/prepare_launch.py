@@ -30,7 +30,11 @@ class Plan:
 
 def load(config: Path) -> Plan:
     """Check all names, dependencies and output ownership before any command starts."""
-    raw = config.read_bytes()
+    return parse(config.read_bytes())
+
+
+def parse(raw: bytes) -> Plan:
+    """Validate an in-memory manifest, including during read-only practice inspection."""
     data = json.loads(raw, object_pairs_hook=run_checks.unique_keys)
     if not isinstance(data, dict):
         raise ValueError("expected a JSON object")

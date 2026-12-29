@@ -207,3 +207,97 @@ def test_review_rejects_unsafe_outputs(inputs, location):
 
     with pytest.raises(ValueError):
         collect(inputs[0], Path(location), cli="never-execute")
+
+
+def test_offline_failure_stops_before_practice(inputs):
+    from scripts.practice_review import collect
+
+    template = inputs[0]
+    out = Path("exports/first")
+    config = json.loads(template.read_bytes())
+    config["precheck"] = {"gradient": [sys.executable, "-c", "raise SystemExit(2)"]}
+    write(template, config)
+    with pytest.raises(ValueError, match="checks failed"):
+        collect(template, out, cli="never-execute")
+    failed = json.loads((out / "precheck/review/packet.json").read_bytes())
+    assert failed["checks"]["gradient"]["exit_code"] == 2
+    assert not (out / "practice.json").exists()
+
+
+@pytest.mark.parametrize(
+    "argv", [["sendit", "run"], ["echo", "{practice}"], [], ["echo", "{seed}"]]
+)
+def test_invalid_fixture_blocks_precheck(inputs, argv):
+    from scripts.practice_review import collect
+
+    template = inputs[0]
+    config = json.loads(template.read_bytes())
+    config.update(fixture={"peak": argv}, precheck={"schedule": ["never-execute"]})
+    write(template, config)
+    out = Path("exports/offline")
+    with pytest.raises(ValueError):
+        collect(template, out, cli="never-execute")
+    assert not (out / "precheck").exists()
+
+
+@pytest.mark.parametrize("workers", [1, 2, 4])
+def test_fixture_reserves_cpus_and_blocks_on_failure(inputs, monkeypatch, workers):
+    import time
+
+    from scripts import practice_review
+
+    study = Path("study.toml")
+    study.write_text(study.read_text() + "resources = {cpus=2}\n")
+    template = inputs[0]
+    config = json.loads(template.read_bytes())
+    config.update(
+        workers=workers,
+        fixture={
+            "peak": [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; Path('started').touch(); raise SystemExit(1)",
+            ],
+        },
+    )
+    write(template, config)
+    out = Path("exports/fixture")
+    calls = []
+
+    def capture(cli, path, *args):
+        calls.append(args[0])
+        assert workers > 2
+        deadline = time.monotonic() + 3
+        while not Path("started").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert Path("started").exists()
+        result = json.loads(inputs[1].read_bytes()) | {"run": "r42-123abc"}
+        write(path, result)
+        return result
+
+    monkeypatch.setattr(practice_review, "capture", capture)
+    with pytest.raises(ValueError, match="checks failed"):
+        practice_review.collect(template, out)
+    assert calls == (["run", "files"] if workers > 2 else [])
+    failed = json.loads((out / "fixture/review/packet.json").read_bytes())
+    assert failed["workers"] == (workers - 2 if workers > 2 else workers)
+    assert failed["status"] == "failed"
+    assert not (out / "evidence").exists()
+
+
+@pytest.mark.parametrize(
+    "paths", [["src/model.py"], ["requirements.lock"], ["study.toml"], ["other.py"], []]
+)
+def test_rejects_ambiguous_verifier_only(inputs, paths):
+    from scripts.practice_review import collect
+
+    study = Path("study.toml")
+    study.write_text(
+        study.read_text().replace(
+            "[environment]", 'entrypoint="model:run"\n[code]\ninclude=["src"]\n[environment]'
+        )
+    )
+    template = inputs[0]
+    write(template, json.loads(template.read_bytes()) | {"verifier_only": paths})
+    with pytest.raises(ValueError, match="verifier_only"):
+        collect(template, Path("exports/first"), cli="never-execute")

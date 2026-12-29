@@ -39,6 +39,38 @@ python3 "$SCRIPTS/practice_review.py" docs/notes/checks.json exports/local-01 --
 
 The [runner](../scripts/practice_review.py) fingerprints the declared inputs and checks the dependency graph before submitting one local practice. It exports only that run, verifies the inputs again, executes the parallel checks and saves times.json. Any failure stops the sequence and retains its directory for inspection. A new attempt needs a new directory. The second command rechecks the existing packet without executing the CLI or validation commands. This path does not launch smoke or main. Use the scientific audit to check the source identity recorded inside the run.
 
+### Catch errors earlier and rerun verification
+
+The following optional fields belong in the same template when using `practice_review.py`. Declare them before the first practice. The scripts are examples supplied by the study. The `*.py` pin above covers all four files.
+
+```json
+{
+  "precheck": {
+    "schedule": ["python", "check_schedule.py"],
+    "gradient": ["python", "check_gradient.py"]
+  },
+  "fixture": {"peak": ["python", "full_fixture.py"]},
+  "verifier_only": ["audit.py"]
+}
+```
+
+- Use `precheck` for quick independent tests on excluded inputs, such as covering every scheduled index and comparing a tiny gradient against the reference. A failure stops before Sendit starts.
+- Use `fixture` for independent full-size local tests. Practice reserves the stage's declared CPU count, defaulting to one. With spare `workers`, fixtures run alongside practice and export using the remaining slots. Otherwise fixtures finish before practice starts. Set `workers` within available CPU and RAM, limit each check to one CPU and budget separately for library threads. These are command limits. The runner cannot constrain nested threads or memory.
+- Both groups accept independent argv arrays, inherit the timeout and have their own logs and packet under the attempt directory. They can use `{out}` for scratch space. They take no practice or seed placeholders. Keep product dependencies in `checks`. Review waits for every group to succeed. Check the total in `times.json` to count overlaps once.
+- Use `verifier_only` to name exact pinned files used exclusively by validation. The runner must be able to import the same Sendit package as the CLI. This option requires bundled code, a lockfile, no sealed datasets and a matching single practice job ID from the local compiler. For `uv.lock`, pin its adjacent `pyproject.toml` too. Never list a scientific plan, threshold, training dependency, fixture definition or data file as verifier code.
+
+After diagnosing a verifier failure or editing an eligible verifier, inspect the original attempt, then recheck into a fresh directory. Keep the original location for subsequent verification.
+
+```sh
+python3 "$SCRIPTS/practice_review.py" docs/notes/checks.json exports/local-01 --explain
+python3 "$SCRIPTS/practice_review.py" docs/notes/checks.json exports/local-02 --recheck exports/local-01
+python3 "$SCRIPTS/practice_review.py" docs/notes/checks.json exports/local-02 --recheck exports/local-01 --verify
+```
+
+`--explain` prints changed pinned paths and, if eligible, which commands will run. It executes no commands. `--recheck` reruns **every** offline and post-export check against the original practice files. It never calls Sendit or reuses a check verdict. The original post-export packet may have failed. Its binding and receipts must remain intact, and the practice itself must have passed. A changed job identity, export, lock, study, template, other pin or file set requires a fresh practice. Keep all earlier attempts, including failures. Protect the original records against rewrites and keep the independent provenance audit.
+
+To extend a passing older `practice_review.py` packet, leave its original template and **all** original pins and glob matches untouched. Put the opt-in fields and any extra commands in a second template. Keep the original checks, dependencies and outputs. Pass that second template as the first argument and append `--original-template docs/notes/old-checks.json` to each command above. The runner verifies the old packet in full before accepting it and binds both sets of inputs to the new evidence. A cached practice with reused jobs remains ineligible.
+
 ### When a practice already exists
 
 Keep the CLI in the experiment directory. Set SCRIPTS to the absolute scripts directory of this checkout. Use fresh filenames for every new attempt. Use the actual Sendit executable for the checkout. On any failure inspect the logs before continuing.
