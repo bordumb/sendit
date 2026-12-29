@@ -137,6 +137,8 @@ def compare(profile, build_seconds, maintenance_seconds, uses, *, fill_runs=(), 
             else:
                 kind = "hit" if m["verified_hit"] else "miss"
             record = {k: m[k] for k in _DURATIONS if _seconds(m.get(k))}
+            if "runtime" not in m:
+                record.pop("first_training_seconds", None)
             groups[identity][path].append(
                 dict(
                     run=run,
@@ -159,7 +161,9 @@ def compare(profile, build_seconds, maintenance_seconds, uses, *, fill_runs=(), 
             cost = build_seconds + maintenance_seconds
             need_fill = volume and not warm_volume
             startup = _project(samples, cost, uses, fill_required=need_fill)
-            measured = all(
+            # A fast fallback only measures another installation. Keep it in
+            # the cost estimate, but never infer a reuse benefit from misses alone.
+            measured = any(s["kind"] == "hit" for s in reuse) and all(
                 "first_training_seconds" in s
                 and "setup_seconds" in s
                 and "dispatch_to_training_seconds" in s

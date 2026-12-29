@@ -1133,10 +1133,12 @@ def image_prepare(
         str | None, typer.Option(help="Build and push one missing environment by reviewed hash")
     ] = None,
     offline: Annotated[
-        bool, typer.Option("--offline", help="Group pinned inputs without registry or catalog access")
+        bool,
+        typer.Option("--offline", help="Group pinned inputs without registry or catalog access"),
     ] = False,
     base_digest: Annotated[
-        str | None, typer.Option(help="Pinned default Runpod base for --offline studies without image")
+        str | None,
+        typer.Option(help="Pinned default Runpod base for --offline studies without image"),
     ] = None,
     json_: Json = False,
 ) -> None:

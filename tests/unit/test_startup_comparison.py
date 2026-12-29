@@ -198,3 +198,14 @@ def test_volume_from_another_region_or_another_mount_cannot_repay_a_fill():
     assert len(separate) == 2 and all(g["decision"] == "insufficient evidence" for g in separate)
     hit["startup"][0].update(volume_key="a", region="other")
     assert len(compare(data, 0, 0, 10, fill_runs=["fill"])["groups"]) == 2
+
+
+@pytest.mark.parametrize("path", ["volume", "baked"])
+def test_fast_fallback_without_a_verified_hit_is_insufficient(path):
+    baseline = lease("fresh", 60)
+    fallback = lease("miss", 10, **{path: True})
+    data = {"runs": [baseline, fallback]}
+    group = compare(data, 0, 0, 10, warm_volume=True)["groups"][0]
+    assert group["seconds"]["miss"] == [5]
+    assert group["through_first_training"] is None
+    assert group["decision"] == "insufficient evidence"

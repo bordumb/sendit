@@ -171,7 +171,9 @@ comparison period. Without either flag the script withholds a volume decision.
   leases. `break_even_uses` counts leases needed to recover costs, including
   equality. The decision favors fresh installation on a tie. Missing first
   dispatch markers, hidden intervals or incomplete measurements leave the
-  broader comparison unavailable. Keep the fresh path in that case.
+  broader comparison unavailable. A comparison also needs a worker-confirmed
+  hit. Even a fast fallback installation cannot establish a reuse benefit.
+  Keep the fresh path when evidence is insufficient.
 - `total_seconds_saved` and `percent_saved` are projections over the requested
   horizon. They exclude queueing before request, the training itself, storage
   charges and teardown. Compare the full verified cycle and price separately.
