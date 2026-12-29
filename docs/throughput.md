@@ -16,7 +16,7 @@
 ## Where shared code belongs
 
 - Keep the coordinator, transport, practice checks, review packets, launch preparation, recovery, and cycle timing in Sendit. They operate on commands, receipts and opaque files.
-- [Spec 0009, section 4](spec/0009_research_throughput.md#4-optional-research-helpers) assigns reusable research methods to the separate 0008 package. Start with [ordered assembly](../scripts/parallel_assembly.py), used by studies 00076–00080. Keep its entry point available for existing imports until callers migrate. [Replay grouping](../examples/throughput/replay.py) and [array framing](../examples/throughput/framing.py) are study-side examples until independent uses demonstrate a stable contract.
+- [The standalone 0008 package](../research/README.md) provides assembly, bounded ordered execution, replay grouping, lossless framing and matched outcomes. Existing example and assembly imports remain available. See [spec 0009, section 4](spec/0009_research_throughput.md#4-optional-research-helpers) for the research contracts.
 - Each study supplies its state identity, tensor layout, labels, thresholds, memory budget and independent reference. Neither the coordinator nor the Rust worker requires the research package.
 
 ## Measure the workflow

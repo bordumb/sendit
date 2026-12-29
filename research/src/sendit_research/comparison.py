@@ -133,3 +133,30 @@ def matched_effects(
         GroupEffect(group, len(effects), mean(effects)) for group, effects in by_group.items()
     )
     return MatchedEffects(tuple(units), mean(unit.difference for unit in units), summaries)
+
+
+def joint_passes(
+    conditions: Mapping[str, Iterable[tuple[str, bool]]],
+) -> tuple[str, ...]:
+    """Return IDs passing every named condition, ordered by the first panel.
+
+    Include a binary outcome for every unit, even those failing earlier conditions.
+    Unit definitions, decision thresholds and any minimum count belong to the caller.
+    """
+    if not conditions:
+        raise ValueError("at least one condition is required")
+    passed: dict[str, bool] | None = None
+    for name, rows in conditions.items():
+        require_name(name, "condition")
+        panel = _index(rows, name)
+        if not panel or any(type(value) is not bool for value in panel.values()):
+            raise ValueError("each condition must contain explicit boolean outcomes")
+        if passed is None:
+            passed = panel
+        elif panel.keys() != passed.keys():
+            raise ValueError(f"unmatched observations in {name!r}")
+        else:
+            for key in passed:
+                passed[key] &= panel[key]
+    assert passed is not None
+    return tuple(key for key, ok in passed.items() if ok)

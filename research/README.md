@@ -68,3 +68,25 @@ include = ["your_experiment", "sendit_research"]
 Sendit bundles those files with the job. The library has no dependencies to add
 to the worker's lockfile. Update the vendored copy deliberately so the study's
 code hashes track the exact version it used.
+
+## Share work without changing the evidence
+
+The scheduler never imports this package.
+
+- `assemble(inputs, build, combine, workers=4)` builds independent parts in spawned CPU processes. Use a main guard, a picklable builder and one numerical thread per process. It preserves order and repeated inputs. Set `workers=1` for the serial reference. A failed build prevents combination.
+- `ordered(work, run, Limits(...))` bounds concurrent threads by CPU and memory and validates one result per stable ID. Reserve memory for shared inputs and the complete returned list separately.
+- `group(parent, identities)` returns first occurrences and an inverse map. At each depth, evaluate `first` and call `restore` to recover every observation. Separate resets, models, wiring, bases and random contexts. Immutable byte tuples must encode all remaining influences, including timing, feedback, probes and answer books. Compare to unshared replay first.
+- `Layout`, `encode` and `decode` preserve SF01 files. Obtain the descriptor independently, cap decoded length, reverse any transform and compare reconstructed bytes. Verify the complete ordered set of part IDs separately. Sendit transports the result as an opaque file.
+- `joint_passes(conditions)` returns IDs passing every named panel in the first panel's order. Supply every unit, including failures. Two conditions can each have two successes while only one start passes both.
+
+```python
+from sendit_research import joint_passes
+
+common = joint_passes({
+    "original": [("A", True), ("B", True), ("C", False)],
+    "rotated": [("C", True), ("B", True), ("A", False)],
+})
+assert common == ("B",)
+```
+
+The legacy paths `scripts/parallel_assembly.py`, `examples/throughput/replay.py` and `examples/throughput/framing.py` are relative links to the standalone modules. Old checkout imports require symlink support. Copy file contents when vendoring a single module. Prefer the package for new studies and pin the exact source. Existing vendored copies retain their own version.
