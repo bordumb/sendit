@@ -188,3 +188,11 @@ def test_ambiguous_recovery(tmp_path, case):
         receipt(b, 40, 45)
     with pytest.raises(ValueError):
         breakdown(a, b, p, {})
+
+
+def test_current_directory_identifies_study(tmp_path, monkeypatch):
+    previous, current, practice = sample(tmp_path)
+    expected = breakdown(previous, current, practice, {})
+    monkeypatch.chdir(current)
+    assert breakdown(previous, Path("."), practice, {}) == expected
+    assert measure([previous, Path(".")])["intervals"][0]["study"] == current.name

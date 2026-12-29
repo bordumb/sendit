@@ -31,6 +31,7 @@ def timestamp(value: object) -> float:
 
 def inspect(study: Path) -> list[tuple[float, float, bool, str]]:
     """Keep timed failed pipelines, exclude offline checks and reject unfinished attempts."""
+    study = study.resolve()
     attempts = []
     for path in sorted((study / "exports/workflows").glob("*/receipt.json")):
         receipt = json.loads(path.read_bytes())
@@ -113,6 +114,7 @@ def breakdown(
     previous: Path, current: Path, practice: Path, targets: dict, *, split_worker=False
 ) -> dict:
     """Include failed attempts and recovery before a single verified pipeline."""
+    current = current.resolve()
     before = sorted(inspect(previous))
     after = sorted(inspect(current))
     if not before[-1][2] or not after[-1][2] or any(r[2] for r in after[:-1]):
