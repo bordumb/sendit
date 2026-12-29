@@ -224,3 +224,25 @@ def test_refuse_changed_build_context_and_damaged_catalog(workspace, monkeypatch
     catalog.write_text('{"damaged":true}')
     prepare("--publish", key, code=2)
     assert catalog.read_text() == '{"damaged":true}'
+
+
+def test_offline_inventory_never_verifies_or_writes(workspace, project):
+    prepare, remote, home, sibling = workspace
+    remote.side_effect = AssertionError("unexpected registry access")
+    options = ("--offline", "--base-digest", BASE)
+    (group,) = prepare("study.toml", str(sibling), *options)
+    assert len(group["studies"]) == 2
+    assert group["status"] == "offline" and group["baked_image"] is None
+    prepare("--offline", code=2)
+    prepare("--base-digest", BASE, code=2)
+    prepare("--offline", "--base-digest", OTHER, code=2)
+    prepare(*options, "--register", PIN, code=2)
+    prepare(*options, "--publish", group["env_hash"], code=2)
+    prepare(*options, "--check", code=2)
+    project.edit("[environment]", f'[environment]\nimage="{OTHER}"')
+    (explicit,) = prepare("--offline")
+    assert explicit["base_image"] == OTHER and explicit["env_hash"] != group["env_hash"]
+    assert len(prepare("study.toml", str(sibling), *options)) == 2
+    assert not home.exists() and not remote.called
+    remote.side_effect = lambda tag: BASE if tag == RUNPOD else PIN
+    assert prepare(str(sibling))[0]["env_hash"] == group["env_hash"]

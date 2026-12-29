@@ -43,7 +43,9 @@ def inspect_environment(
         "python": env.python,
         "platform": "linux/amd64",
         "volume_configured": volume,
-        "volume_eligible": target.backend == "runpod" and bool(env.lock),
+        "volume_eligible": target.backend == "runpod"
+        and bool(env.lock)
+        and images.exact_image(env.baked_image or base or ""),
         "selected": None,
         "verified": None,
         "matching_locks": 0,
@@ -54,7 +56,9 @@ def inspect_environment(
         info["reason"] = reason
         if env.lock and target.backend == "runpod" and not env.baked_image:
             info["recommendation"] = (
-                "Include the first fill and warmup when comparing this volume with --no-cache"
+                "Pin the base image digest before sharing a volume environment"
+                if volume and not info["volume_eligible"]
+                else "Include the first fill and warmup when comparing this volume with --no-cache"
                 if volume
                 else "Measure fresh setup first. For repeated locks compare "
                 "sendit image bake --target TARGET --registry REPO including build and pulls"
@@ -116,6 +120,7 @@ def inspect_environment(
         return miss("registry digest changed or could not be verified")
     info.update(
         selected=item["baked_image"],
+        volume_eligible=True,
         verified=item["baked_image"],
         reason="verified dependency image selected",
         recommendation="Reuse the pinned image",

@@ -101,8 +101,20 @@ def prepare(
     *,
     register: str | None = None,
     publish: str | None = None,
+    offline: bool = False,
+    base_digest: str | None = None,
 ) -> list[dict[str, Any]]:
     """Check each unique environment once. Only act on a single reviewed identity."""
+    if offline and (register is not None or publish is not None):
+        raise ValueError("--offline cannot register or publish images")
+    if base_digest is not None and (
+        not offline
+        or not images.exact_image(base_digest)
+        or base_digest.split("@")[0] != RUNPOD.split(":")[0]
+    ):
+        raise ValueError(
+            "--base-digest requires --offline and the pinned default Runpod repository"
+        )
     if not re.fullmatch(_REPOSITORY, registry):
         raise ValueError(
             "pass --registry OWNER/REPO or HOST/OWNER/REPO without a tag or credentials"
@@ -114,15 +126,16 @@ def prepare(
     if register is not None and publish is not None:
         raise ValueError("choose --register or --publish")
     paths = list(dict.fromkeys(p.resolve() for p in studies or [Path("study.toml")]))
-    project = load_settings(paths[0].parent).project
+    root = paths[0].parent
+    project = find_project(root) if offline else load_settings(root).project
     home = Path(os.environ.get("SENDIT_HOME") or project / ".sendit").expanduser()
     target_file = (
         Path(target) if target.endswith(".toml") else project / "targets" / f"{target}.toml"
     )
     if load_target(target_file).backend != "runpod":
         raise ValueError("automatic reuse requires a Runpod target")
-    records = images.load_baked_images(home, strict=True)
-    default_base = None
+    records = [] if offline else images.load_baked_images(home, strict=True)
+    default_base = base_digest
     groups: dict[str, dict[str, Any]] = {}
     sources: dict[str, tuple[Path, StudyDocument, dict[str, Any]]] = {}
     for path in paths:
@@ -134,7 +147,7 @@ def prepare(
             raise ValueError(f"{path} already overrides automatic reuse with baked_image")
         if not env.lock or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", env.python):
             raise ValueError(f"{path} requires a lock and numeric Python version")
-        if not env.image and default_base is None:
+        if not env.image and default_base is None and not offline:
             default_base = images.probe_digest(RUNPOD)
         base = env.image or default_base
         if (
@@ -163,7 +176,7 @@ def prepare(
             groups[key]["studies"].append(str(path))
             continue
         sources[key] = path.parent, pinned, identity
-        status, remote = _registry_status(identity, records)
+        status, remote = ("offline", None) if offline else _registry_status(identity, records)
         groups[key] = dict(
             **identity,
             studies=[str(path)],

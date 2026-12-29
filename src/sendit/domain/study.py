@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
@@ -58,6 +59,11 @@ class StudyHeader(DomainModel):
     def _distinct_tags(self) -> Self:
         _unique(self.tags, "tag in study.tags")
         return self
+
+
+def exact_image(image: str) -> bool:
+    """Require a complete registry digest for environment reuse."""
+    return bool(re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", image))
 
 
 class Environment(DomainModel):

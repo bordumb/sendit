@@ -104,3 +104,74 @@ Record these three durations on each lease, without adding worker setup twice.
 For a fresh lease taking F seconds, a first fill taking C seconds and a hit taking H seconds, estimate N fresh leases as N × F. Compare with C + (N − 1) × H plus one-time costs. Do this per timing definition and include misses. If H is at least F, repeated hits alone cannot recover a slow fill. Use a paired trial before making a default change.
 
 In an exploratory A100 trial with a common Python 3.12 lock, ten fresh leases had median setup of 32.73 s. A network fill took 86.64 s and a hit took 0.005 s. With dispatch-to-training included the estimates became 40.66 s fresh, 106.78 s fill and 14.30 s hit. That scenario requires four leases including the fill to beat fresh installs before counting provisioning or storage. The workflows differed and lacked matching recorded base digests. This observation can guide a benchmark, but cannot predict another site's saving.
+
+## Plan offline and compare measured leases
+
+To group explicitly named studies without looking up the registry or opening the
+catalog, run the following inside the first study. Omit `--base-digest` if all
+studies already pin their base. Otherwise substitute the complete previously
+verified default Runpod digest for `FULL_DIGEST`.
+
+```sh
+uv run sendit image prepare study.toml ../00002_other/study.toml \
+  --target runpod --registry ghcr.io/owner/sendit-envs \
+  --offline --base-digest runpod/pytorch@sha256:FULL_DIGEST --json
+```
+
+The `offline` status describes compatible build inputs only. The supplied digest
+applies to studies without an explicit image and never changes their files. Repeat
+the command online without `--offline` or `--base-digest`, add `--check` and verify
+the same environment hash and selected image digest before counting on a hit.
+Offline mode rejects checking, registration and publication.
+
+Runpod shares a volume's Python environment only when the actual container
+reference has a complete digest. Its key includes the image, Linux amd64,
+Python, the lock archive and install command. The first use of the new key needs
+a fresh fill even if an older key exists. Mutable or implicit base tags without
+a pinned baked image use local installation. The configured mount, placement
+constraints and associated costs still apply. Check `volume_eligible` in the plan.
+
+For a paired trial, pin the same base in the study before practice. Keep the
+workload, data center, GPU and worker versions fixed. Use the ordinary pipeline
+with `--no-cache` for the baseline and retain each pipeline receipt. Mark the
+actual start of training with `ctx["phase"]("training")` and optionally mark
+warmup separately. Capture a profile after release.
+
+```sh
+uv run sendit profile --last 30 --json > exports/profile.json
+python3 ../../scripts/compare_startup.py exports/profile.json \
+  --uses 6 --build-seconds 120 --maintenance-seconds 30
+python3 ../../scripts/compare_startup.py exports/profile.json \
+  --uses 6 --build-seconds 0 --maintenance-seconds 10 --fill-run RUN_ID
+```
+
+These are illustrative scenarios. Supply one-time build and maintenance seconds
+for the path being evaluated. The first example evaluates a baked image. The
+second uses a single-machine volume installation independently confirmed to be
+a first fill. Repeat `--fill-run` for independent fill trials to use their mean.
+Use `--warm-volume` only if a trusted volume was already filled before the
+comparison period. Without either flag the script withholds a volume decision.
+
+- The profile's `seconds` covers provisioning plus preparation, including any
+  image pull. `setup_seconds` is nested inside preparation.
+- `first_training_seconds` estimates elapsed time from machine request to first
+  training. It adds the coordinator's request-to-dispatch duration to the
+  worker's offset to training. That offset includes imports, warmup and any
+  other work before training. Imports have no separate timer. `warmup_seconds`
+  measures the union of marked warmup intervals before training. Inspect
+  `clock_gap_seconds` for dispatch and completion uncertainty.
+- The script compares each observed image digest and volume configuration
+  separately with matching fresh installs. It separates studies, purposes,
+  regions, hardware and build identities. Check data center, workload and
+  worker versions yourself. Missing identities, including older runs without
+  environment receipts, contribute to `unmatched`. Inspect excluded samples
+  and preflight failures before deciding whether the comparison is representative.
+- `through_first_training` uses the mean of the observed steady hits and misses,
+  including worker fallbacks. A measured fill replaces one of the expected
+  leases. `break_even_uses` counts leases needed to recover costs, including
+  equality. The decision favors fresh installation on a tie. Missing first
+  dispatch markers, hidden intervals or incomplete measurements leave the
+  broader comparison unavailable. Keep the fresh path in that case.
+- `total_seconds_saved` and `percent_saved` are projections over the requested
+  horizon. They exclude queueing before request, the training itself, storage
+  charges and teardown. Compare the full verified cycle and price separately.

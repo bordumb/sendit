@@ -10,7 +10,7 @@ from typing import Any
 from ..domain.jobs import BlobKind, BlobRef, DataPart, DataRef, Job, JobKind, split_seed
 from ..domain.placement import Assignment
 from ..domain.primitives import canonical_digest, plain
-from ..domain.study import StudyDocument
+from ..domain.study import StudyDocument, exact_image
 from ..domain.wire import (
     BlobSource,
     DataFile,
@@ -76,13 +76,19 @@ class OrderBuilder:
         if build is None:
             return None
         cache = None if local else run.target.cache
-        baked_venv = (
-            "/opt/sendit-venv"
-            if (not local and run.document.environment.baked_image)
-            else None
-        )
+        key = build.key
+        env = run.document.environment
+        if cache is not None and run.target.backend == "runpod":
+            # The installed venv depends on the actual container as well as the
+            # lock archive and install command. Never share it across mutable tags.
+            image = env.baked_image or env.image
+            if image and exact_image(image):
+                key = canonical_digest(["linux/amd64", image, env.python, build.key])
+            else:
+                cache = None
+        baked_venv = "/opt/sendit-venv" if not local and env.baked_image else None
         return EnvironmentSetup(
-            key=build.key,
+            key=key,
             archive=self.source(build.archive),
             command=build.command,
             python=build.python,
@@ -90,7 +96,7 @@ class OrderBuilder:
             cache_dir=cache.mount_path if cache is not None else None,
             uv_cache=bool(cache.uv_cache) if cache is not None else False,
             baked_venv=baked_venv,
-            python_version=run.document.environment.python,
+            python_version=env.python,
         )
 
     def code(self, run: RunState, digest: str) -> BlobSource | None:

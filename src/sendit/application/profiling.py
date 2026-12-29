@@ -8,6 +8,7 @@ from typing import Any
 
 from ..domain.jobs import JobKind
 from ..domain.ledger import Entry, EntryType
+from ..domain.primitives import canonical_digest
 from .state import RunState
 from .timing import details, number, transfer
 
@@ -69,6 +70,7 @@ def _spans(
                     job_id=job,
                     attempt=data.get("attempt"),
                     machine=machine,
+                    dispatch_seconds=start - run.nodes[machine].requested_at,
                     node_rank=rank,
                     outcome=outcome,
                     coordinator_seconds=duration,
@@ -139,6 +141,37 @@ def split_time(start: float, end: float, spans: list[Span]) -> dict[str, float]:
     return dict(seconds)
 
 
+def _first_training(reports: list[dict[str, Any]]) -> dict[str, dict[str, float | None]]:
+    """Anchor worker offsets to the first dispatch on each lease, never a later retry."""
+    first: dict[str, dict[str, Any]] = {}
+    for report in reports:
+        name = report["machine"]
+        if name not in first or report["dispatch_seconds"] < first[name]["dispatch_seconds"]:
+            first[name] = report
+    observed = {}
+    for name, report in first.items():
+        intervals = report.get("intervals", [])
+        start = min((s["start"] for s in intervals if s["name"] == "training"), default=None)
+        dispatch = report["dispatch_seconds"]
+        if (
+            start is None
+            or report.get("incomplete")
+            or dispatch < 0
+            or start > report["coordinator_seconds"]
+        ):
+            continue
+        # Concurrent ranks can warm up together. Count their union before training once.
+        warmup = [(s["start"], s["end"], "warmup") for s in intervals if s["name"] == "warmup"]
+        observed[name] = {
+            "request_to_dispatch_seconds": dispatch,
+            "dispatch_to_training_seconds": start,
+            "warmup_seconds": split_time(0, start, warmup).get("warmup"),
+            "first_training_seconds": dispatch + start,
+            "clock_gap_seconds": report["clock_gap_seconds"],
+        }
+    return observed
+
+
 def profile_run(
     run: RunState, entries: Iterable[Entry], now: float, *, hidden: bool = False
 ) -> dict[str, Any]:
@@ -149,11 +182,13 @@ def profile_run(
     if hidden:
         for report in reports:
             report.pop("intervals", None)
+    starts = _first_training(reports)
     phases = empty_phases()
     startup = []
     env = run.document.environment
     lock = run.submission.environment
-    volume = bool(run.target.cache and run.target.cache.volume_id)
+    cache = run.target.cache
+    volume_key = canonical_digest(cache.volume_id) if cache and cache.volume_id else None
     for node in run.nodes.values():
         stop = node.released_at if node.released_at is not None else now
         cursor = node.requested_at
@@ -169,14 +204,20 @@ def profile_run(
             if not node.local and lock and lock.lock_sha256:
                 startup.append(
                     {
+                        "machine": node.name,
                         "backend": run.target.backend,
+                        "region": getattr(run.target, "region", None),
+                        "purpose": getattr(run.submission, "purpose", None),
+                        "build_key": getattr(lock, "key", None),
+                        **starts.get(node.name, {}),
                         "gpu": node.shape.gpu_model if node.shape else None,
                         "gpus": node.gpus,
                         "lock": lock.lock_sha256,
                         "python": env.python,
                         "base": env.image,
                         "baked": bool(env.baked_image),
-                        "volume": volume,
+                        "volume": volume_key is not None,
+                        "volume_key": volume_key,
                         "python_configured": env.python,
                         "chosen_digest": env.baked_image,
                         "runtime": node.runtime,
@@ -184,6 +225,7 @@ def profile_run(
                         "verified_hit": (
                             node.runtime.get("source") in ("cached", "baked")
                             and node.runtime.get("lock_sha256") == lock.lock_sha256
+                            and node.runtime.get("python") == env.python
                         )
                         if node.runtime.get("source", "unknown") != "unknown"
                         else None,

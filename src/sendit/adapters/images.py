@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..application.bundling import file_sha256
-from ..domain.study import StudyDocument
+from ..domain.study import StudyDocument, exact_image
 from .files import write_atomic
 
 _ACCEPT = ", ".join(
@@ -52,11 +52,6 @@ def bake_key(base: str, python: str, lock: Path, platform: str) -> str:
     if platform != "linux/amd64":
         identity += ":" + platform
     return compute_env_hash(base, python, identity)
-
-
-def exact_image(image: str) -> bool:
-    """Require a complete registry digest for automatic selection."""
-    return bool(re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", image))
 
 
 def render_baked_dockerfile(

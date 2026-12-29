@@ -1132,6 +1132,12 @@ def image_prepare(
     publish: Annotated[
         str | None, typer.Option(help="Build and push one missing environment by reviewed hash")
     ] = None,
+    offline: Annotated[
+        bool, typer.Option("--offline", help="Group pinned inputs without registry or catalog access")
+    ] = False,
+    base_digest: Annotated[
+        str | None, typer.Option(help="Pinned default Runpod base for --offline studies without image")
+    ] = None,
     json_: Json = False,
 ) -> None:
     """Check shared Runpod environments. Read-only unless you pass --register or --publish."""
@@ -1139,7 +1145,17 @@ def image_prepare(
 
     if check and (register is not None or publish is not None):
         raise ConfigError("--check is read-only")
-    groups = prepare(studies or [], target, registry, register=register, publish=publish)
+    if check and offline:
+        raise ConfigError("--check requires online verification")
+    groups = prepare(
+        studies or [],
+        target,
+        registry,
+        register=register,
+        publish=publish,
+        offline=offline,
+        base_digest=base_digest,
+    )
     if json_:
         show.data(groups)
     else:
