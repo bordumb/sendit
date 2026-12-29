@@ -254,6 +254,8 @@ def _hello(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     return {
         "api": API_VERSION,
         "agent_protocol": PROTOCOL,
+        "timing_version": 1,
+        "largest_file": service.blobs.largest_file,
         "owner": service.coordinator.settings.owner,
         "you": who.model_dump(mode="json", exclude={"token"}),
         "powers": sorted(power.value for power in who.powers),
@@ -306,7 +308,7 @@ def _profile(service: Service, who: Grant, args: dict[str, Any]) -> Any:
     for run in reversed(selected):
         entries = list(service.ledger.entries(run=run.id, types=ATTEMPTS))
         with service.coordinator.lock:
-            rows.append(profile_run(run, entries, service.clock()))
+            rows.append(profile_run(run, entries, service.clock(), hidden=scores_hidden(run)))
     return rows
 
 
@@ -816,8 +818,8 @@ def _cancel(service: Service, who: Grant, args: dict[str, Any]) -> Any:
 
 @operation("check_connections", Power.READ)
 def _check_connections(service: Service, who: Grant, args: dict[str, Any]) -> Any:
-    """Try the store and every configured provider, and name what fails."""
-    del who, args
+    """Check the store and the requested account, or all accounts without a target."""
+    del who
     found: list[dict[str, Any]] = []
 
     def attempt(name: str, work: Callable[[], str]) -> None:
@@ -839,6 +841,13 @@ def _check_connections(service: Service, who: Grant, args: dict[str, Any]) -> An
 
     attempt("store", store)
     prefix = f"sendit-{service.coordinator.settings.owner}-"
+    if "target" in args:
+        target=Target.parse(args["target"])
+        def owned() -> str:
+            provider=service.coordinator.tools.provider(target)
+            return f"{len(provider.list_owned(prefix))} machines of ours running"
+        attempt(provider_key(target),owned)
+        return found
     for name, provider in service.providers().items():
         attempt(name, lambda p=provider: f"{len(p.list_owned(prefix))} machines of ours running")
     for name, problem in service.unreachable().items():

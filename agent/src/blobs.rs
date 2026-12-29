@@ -292,6 +292,8 @@ impl Blobs {
     ) -> io::Result<()> {
         let size = fs::metadata(self.place(sha))?.len();
         let mut pause = 1u64;
+        let mut first_put = None;
+        let mut retries = 0u64;
         let mut asked_at = f64::MIN;
         loop {
             if give_up() {
@@ -333,20 +335,51 @@ impl Blobs {
                 if link.contains("x-amz-checksum-sha256") {
                     request = request.set("x-amz-checksum-sha256", &checksum(sha));
                 }
-                let sent = request.timeout(Duration::from_secs(3600)).send(self.open(sha)?);
-                if sent.is_ok() {
+                let start = *first_put.get_or_insert_with(clock::steady);
+                if send_direct(request, self.open(sha)?, give_up)? {
+                    let end = clock::steady();
                     self.events.emit(
                         "blob_sent",
                         Some(job),
-                        json!({ "sha256": sha, "size": size }),
+                        json!({
+                            "sha256": sha, "size": size, "bytes": size, "mode": "direct", "direction": "put",
+                            "start": start, "end": end, "seconds": end - start, "retries": retries,
+                        }),
                     );
                     self.answer(sha, None);
                     return Ok(());
                 }
-                std::thread::sleep(Duration::from_secs(pause));
+                retries += 1;
+                for _ in 0..(pause * 10) {
+                    if give_up() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 pause = (pause * 2).min(30);
                 asked_at = f64::MIN;
             }
+        }
+    }
+}
+
+/// A direct PUT may block in the HTTP client even after the job has been
+/// cancelled. The waiting job must still release its lease. A late response can
+/// never mark this digest stored or publish a manifest on the agent's behalf.
+fn send_direct(request: ureq::Request, file: File, give_up: &dyn Fn() -> bool) -> io::Result<bool> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let sent = request.timeout(Duration::from_secs(3600)).send(file);
+        let _ = send.send(sent.is_ok());
+    })?;
+    loop {
+        if give_up() {
+            return Err(io::Error::other("upload cancelled"));
+        }
+        match receive.recv_timeout(Duration::from_millis(100)) {
+            Ok(sent) => return Ok(sent),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return Err(io::Error::other("upload worker stopped")),
         }
     }
 }

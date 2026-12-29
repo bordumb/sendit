@@ -243,8 +243,7 @@ impl Agent {
         if self.lease.lock().unwrap().draining {
             return Err("this machine is stopping".into());
         }
-        let handle =
-            Arc::new(Handle::new(order.vram_limit_gb.map(|gb| gb * 1024.0), order.gpus.clone()));
+        let handle = Arc::new(Handle::new(&order, self.lease.lock().unwrap().epoch));
         {
             let mut running = self.running.lock().unwrap();
             if running.contains_key(&name) {
@@ -253,6 +252,12 @@ impl Agent {
             let marker = self.dir.join("work").join(format!(".{}-{}", name.0, name.1));
             if fs::OpenOptions::new().write(true).create_new(true).open(marker).is_err() {
                 return Ok(());
+            }
+            for ((id, attempt), previous) in running.iter() {
+                if *id == order.job_id {
+                    let older = if *attempt < order.attempt { previous } else { &handle };
+                    older.staging.obsolete.store(true, Ordering::Release);
+                }
             }
             running.insert(name.clone(), handle.clone());
         }
@@ -269,7 +274,9 @@ impl Agent {
         let agent = self.clone();
         std::thread::spawn(move || {
             let answer = match agent.check(&plan) {
-                Ok(output) => json!({ "ok": true, "message": "", "output": output }),
+                Ok((output, runtime)) => {
+                    json!({ "ok": true, "message": "", "output": output, "runtime":runtime })
+                }
                 Err(problem) => json!({
                     "ok": false,
                     "kind": problem.kind,

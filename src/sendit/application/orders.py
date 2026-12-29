@@ -90,6 +90,7 @@ class OrderBuilder:
             cache_dir=cache.mount_path if cache is not None else None,
             uv_cache=bool(cache.uv_cache) if cache is not None else False,
             baked_venv=baked_venv,
+            python_version=run.document.environment.python,
         )
 
     def code(self, run: RunState, digest: str) -> BlobSource | None:

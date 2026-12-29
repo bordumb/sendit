@@ -9,10 +9,12 @@ from typing import Any
 from ..domain.jobs import JobKind
 from ..domain.ledger import Entry, EntryType
 from .state import RunState
+from .timing import details, number, transfer
 
 ATTEMPTS = (
     EntryType.ATTEMPT_STARTED,
     EntryType.ATTEMPT_FAILED,
+    EntryType.RANK_DONE,
     EntryType.JOB_DONE,
     EntryType.JOB_FAILED,
     EntryType.JOB_CANCELLED,
@@ -27,6 +29,11 @@ PHASES = (
     "analysis",
     "review",
     "bookkeeping",
+    "warmup",
+    "encoding",
+    "finalization",
+    "wait",
+    "overlap",
     "unclassified",
 )
 Span = tuple[float, float, str]
@@ -37,24 +44,60 @@ def empty_phases() -> dict[str, dict[str, float]]:
     return {p: {"seconds": 0.0, "usd": 0.0, "samples": 0} for p in PHASES}
 
 
-def _spans(run: RunState, entries: Iterable[Entry], end: float) -> dict[str, list[Span]]:
+def _spans(
+    run: RunState, entries: Iterable[Entry], end: float, reports: list[dict[str, Any]]
+) -> dict[str, list[Span]]:
     opened: dict[str, tuple[float, list[str], str]] = {}
     spans: dict[str, list[Span]] = defaultdict(list)
+    ranks: dict[tuple[str, int], dict[str, Any]] = {}
 
-    def close(job: str, when: float, artifact: float = 0.0) -> None:
-        if job in opened:
-            start, machines, phase = opened.pop(job)
-            for rank, machine in enumerate(machines):
-                # Only the lead rank publishes outputs. Clamp to the coordinator interval.
-                transfer = min(max(0.0, artifact), max(0.0, when - start)) if rank == 0 else 0.0
-                spans[machine].append((start, when - transfer, phase))
-                if transfer:
-                    spans[machine].append((when - transfer, when, "artifact_transfer"))
+    def close(job: str, when: float, data: dict[str, Any], outcome: str) -> None:
+        if job not in opened:
+            return
+        start, machines, phase = opened.pop(job)
+        duration = max(0.0, when - start)
+        for rank, machine in enumerate(machines):
+            usage = ranks.pop((job, rank), None) or (data.get("usage") if rank == 0 else None) or {}
+            segments, info = details(usage, duration)
+            transfers = [
+                clean
+                for row in data.get("transfers", [])
+                if row.get("node") == machine and (clean := transfer(row))
+            ]
+            reports.append(
+                dict(
+                    job_id=job,
+                    attempt=data.get("attempt"),
+                    machine=machine,
+                    node_rank=rank,
+                    outcome=outcome,
+                    coordinator_seconds=duration,
+                    transfers=transfers,
+                    **info,
+                )
+            )
+            if any(r["rank"] >= -1 for r in info.get("intervals", [])):
+                # Durations share a worker clock. Anchor offsets to dispatch ONLY for
+                # allocating concurrent attempts. Expose the signed clock gap separately.
+                for lo, hi, label in segments:
+                    if lo < duration:
+                        spans[machine].append((start + lo, min(start + hi, when), label))
+                if info["worker_seconds"] < duration:
+                    spans[machine].append((start + info["worker_seconds"], when, "unclassified"))
+            else:
+                # Preserve existing inference for old agents and uninstrumented stages.
+                artifact = number(usage.get("artifact_seconds")) or 0.0
+                elapsed = min(artifact, duration) if rank == 0 else 0.0
+                spans[machine].append((start, when - elapsed, phase))
+                if elapsed:
+                    spans[machine].append((when - elapsed, when, "artifact_transfer"))
 
     for entry in entries:
         key = entry.data["job_id"]
-        duration = (entry.data.get("usage") or {}).get("artifact_seconds")
-        close(key, entry.time, duration if isinstance(duration, int | float) else 0.0)
+        if entry.type is EntryType.RANK_DONE:
+            ranks[(key, entry.data["rank"])] = entry.data["event"].get("usage") or {}
+            continue
+        close(key, entry.time, entry.data, entry.type.value)
         if entry.type is EntryType.ATTEMPT_STARTED and key in run.jobs:
             job = run.jobs[key].job
             scoring = job.kind is JobKind.SCORE or job.stage.lower().split("_")[0] in {
@@ -69,7 +112,7 @@ def _spans(run: RunState, entries: Iterable[Entry], end: float) -> dict[str, lis
             nodes = [p["node"] for p in entry.data["places"]]
             opened[key] = entry.time, nodes, "evaluation" if scoring else "training"
     for key in list(opened):
-        close(key, end)
+        close(key, end, {}, "active")
     return spans
 
 
@@ -96,10 +139,16 @@ def split_time(start: float, end: float, spans: list[Span]) -> dict[str, float]:
     return dict(seconds)
 
 
-def profile_run(run: RunState, entries: Iterable[Entry], now: float) -> dict[str, Any]:
+def profile_run(
+    run: RunState, entries: Iterable[Entry], now: float, *, hidden: bool = False
+) -> dict[str, Any]:
     """Reconstruct attempt windows from ledger facts, including retries and replacements."""
     end = run.finished_at if run.finished_at is not None else now
-    attempts = _spans(run, entries, end)
+    reports: list[dict[str, Any]] = []
+    attempts = _spans(run, entries, end, reports)
+    if hidden:
+        for report in reports:
+            report.pop("intervals", None)
     phases = empty_phases()
     startup = []
     env = run.document.environment
@@ -128,6 +177,21 @@ def profile_run(run: RunState, entries: Iterable[Entry], now: float) -> dict[str
                         "base": env.image,
                         "baked": bool(env.baked_image),
                         "volume": volume,
+                        "python_configured": env.python,
+                        "chosen_digest": env.baked_image,
+                        "runtime": node.runtime,
+                        "source": node.runtime.get("source", "unknown"),
+                        "verified_hit": (
+                            node.runtime.get("source") in ("cached", "baked")
+                            and node.runtime.get("lock_sha256") == lock.lock_sha256
+                        )
+                        if node.runtime.get("source", "unknown") != "unknown"
+                        else None,
+                        "fallback": node.runtime.get("fallback"),
+                        "setup_seconds": node.runtime.get("setup_seconds"),
+                        "boot_seconds": boot,
+                        "prepare_seconds": prep,
+                        "pull_seconds": None,
                         "seconds": boot + prep,
                         "usd": (boot + prep) * node.hourly_usd / 3600,
                     }
@@ -145,4 +209,16 @@ def profile_run(run: RunState, entries: Iterable[Entry], now: float) -> dict[str
         "spent_usd": run.spent(now),
         "phases": phases,
         "startup": startup,
+        "timing_version": 1,
+        "queue_seconds": (
+            max(0.0, min(n.requested_at for n in run.nodes.values()) - run.submitted_at)
+            if run.nodes
+            else None
+        ),
+        "machine_seconds": sum(p["seconds"] for p in phases.values()),
+        "workers": {n.name: n.runtime for n in run.nodes.values()},
+        "attempts": reports,
+        "reused_jobs": sum(bool(getattr(state, "reused", False)) for state in run.jobs.values()),
+        "instrumented_attempts": sum(bool(a.get("timing_version")) for a in reports),
+        "counters_hidden": hidden,
     }

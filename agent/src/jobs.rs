@@ -1,5 +1,7 @@
 //! Running one attempt: fetch files, start Python, watch it, save what it made.
 
+mod staging;
+
 use crate::agent::Agent;
 use crate::blobs::hex;
 use crate::clock;
@@ -68,6 +70,7 @@ pub struct Stop {
 /// The parts of a running attempt that other threads may touch.
 #[derive(Default)]
 pub struct Handle {
+    pub staging: staging::Scope,
     pub pid: AtomicI32,
     stop: Mutex<Option<Stop>>,
     over_memory: Mutex<Option<String>>,
@@ -80,8 +83,13 @@ pub struct Handle {
 }
 
 impl Handle {
-    pub fn new(vram_limit_mib: Option<f64>, gpus: Vec<u32>) -> Self {
-        Self { vram_limit_mib, gpus, ..Self::default() }
+    pub fn new(order: &JobOrder, epoch: u64) -> Self {
+        Self {
+            staging: staging::Scope::new(order, epoch),
+            vram_limit_mib: order.vram_limit_gb.map(|gb| gb * 1024.0),
+            gpus: order.gpus.clone(),
+            ..Self::default()
+        }
     }
 
     pub fn stop(&self, stop: Stop) {
@@ -158,12 +166,14 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
     let began = clock::steady();
     let log_path = agent.dir.join("logs").join(format!("{}-{}.log", order.job_id, order.attempt));
     let mut waited = 0.0;
-    let mut artifact_seconds = 0.0;
+    let mut telemetry = Value::Null;
+    let mut publication = None;
     let mut metrics_log: Option<BlobSource> = None;
     let outcome = prepare(agent, order).and_then(|work| {
         let result = wait_for_compiler(agent, order, handle, &mut waited).and_then(|leads| {
-            supervise(agent, order, handle, &work, &log_path, leads, &mut artifact_seconds)
+            supervise(agent, order, handle, &work, &log_path, leads, &mut publication)
         });
+        telemetry = crate::telemetry::read(&work.folder, &order.ranks, began, clock::steady());
         if let Some(group) = &order.compile_group {
             let name = (order.job_id.clone(), order.attempt);
             if result.is_ok() {
@@ -189,16 +199,31 @@ pub fn run(agent: &Arc<Agent>, order: &JobOrder, handle: &Arc<Handle>) {
         "gpu_percent": handle.mean_busy(),
         "gpus": order.gpus.len(),
         "compile_wait": waited,
-        "artifact_seconds": artifact_seconds,
+        "artifact_seconds": publication.map_or(0.0, |(start, end, _)| end - start),
+        "artifact_start": publication.map(|(start, _, _)| start - began),
+        "artifact_ok": publication.map(|(_, _, ok)| ok),
+        "agent_zero": began,
+        "staging": *handle.staging.intervals.lock().unwrap(),
+        "staging_epoch": handle.staging.active().then_some(handle.staging.epoch),
+        "telemetry": telemetry,
     });
+    let interrupted = || handle.staging.interrupted(agent, handle);
     if let Some(mlog) = &metrics_log {
-        let _ = agent.blobs.publish(mlog, job, &|| agent.expired());
+        let _ = agent.blobs.publish(mlog, job, &interrupted);
     }
+    if outcome.is_ok()
+        && let Some(log) = &log
+    {
+        let _ = agent.blobs.publish(log, job, &interrupted);
+    }
+    let outcome = outcome.and_then(|value| {
+        if handle.staging.active() && interrupted() {
+            return Err(Problem::new("cancelled", "staged attempt expired before commit"));
+        }
+        Ok(value)
+    });
     match outcome {
         Ok((result, outputs)) => {
-            if let Some(log) = &log {
-                let _ = agent.blobs.publish(log, job, &|| agent.expired());
-            }
             agent.events.emit(
                 "finished",
                 Some(job),
@@ -262,7 +287,7 @@ fn prepare(agent: &Agent, order: &JobOrder) -> Result<Work, Problem> {
     fs::create_dir_all(&scratch).map_err(&local)?;
     fs::create_dir_all(agent.dir.join("logs")).map_err(&local)?;
     let code = order.code.as_ref().map(|blob| agent.unpack(blob)).transpose().map_err(transfer)?;
-    let python = agent.python(order.setup.as_ref(), &order.python)?;
+    let (python, _) = agent.python(order.setup.as_ref(), &order.python)?;
     let mut work = Work {
         folder: folder.clone(),
         scratch,
@@ -490,7 +515,7 @@ fn supervise(
     work: &Work,
     log_path: &Path,
     compiles: bool,
-    artifact_seconds: &mut f64,
+    publication: &mut Option<(f64, f64, bool)>,
 ) -> Outcome {
     let job = (order.job_id.as_str(), order.attempt);
     let local = machine_problem("could not start Python");
@@ -555,11 +580,12 @@ fn supervise(
     // A finished job no longer needs its checkpoints. A failed one resumes from them.
     finishing.store(ended.is_ok(), Ordering::SeqCst);
     drop(tell);
+    let staged = handle.staging.finish(ended.is_ok());
     let _ = uploader.join();
     let result = ended?;
     let start = clock::steady();
-    let saved = save_outputs(agent, order, work, result);
-    *artifact_seconds = clock::steady() - start;
+    let saved = save_outputs(agent, order, work, result, handle, &staged?);
+    *publication = Some((start, clock::steady(), saved.is_ok()));
     saved
 }
 
@@ -724,6 +750,8 @@ fn serve_rank(
     writeln!(stream, "{context}")?;
     handle.ranks.lock().unwrap().push(stream.try_clone()?);
     let (agent, tell, upload) = (agent.clone(), tell.clone(), upload.clone());
+    let handle = handle.clone();
+    let scratch = PathBuf::from(context["scratch_dir"].as_str().unwrap_or(""));
     std::thread::spawn(move || {
         let Ok(input) = stream.try_clone() else { return };
         for line in BufReader::new(input).lines() {
@@ -769,6 +797,18 @@ fn serve_rank(
                     "values": {},
                     "time": clock::wall(),
                 })),
+                "declare_output" | "stage_output" => {
+                    let status = handle.staging.request(&agent, &handle, &scratch, &message);
+                    let answer = json!({
+                        "type": "output_staged",
+                        "error": status.as_ref().err().map(ToString::to_string),
+                    });
+                    if let Err(error) = status {
+                        let _ = tell.send(Said::Error(staging::problem(error)));
+                    }
+                    let _ = writeln!(stream, "{answer}");
+                    continue;
+                }
                 "checkpoint" => {
                     let step = message["step"].as_i64().unwrap_or(0);
                     let phase = text("phase");
@@ -845,7 +885,14 @@ fn send_checkpoints(
     }
 }
 
-fn save_outputs(agent: &Agent, order: &JobOrder, work: &Work, result: Value) -> Outcome {
+fn save_outputs(
+    agent: &Agent,
+    order: &JobOrder,
+    work: &Work,
+    result: Value,
+    handle: &Handle,
+    staged: &staging::Staging,
+) -> Outcome {
     let job = (order.job_id.as_str(), order.attempt);
     let mut outputs = BTreeMap::new();
     if order.ranks.node_rank > 0 {
@@ -858,8 +905,12 @@ fn save_outputs(agent: &Agent, order: &JobOrder, work: &Work, result: Value) -> 
                 format!("the job did not write its output {:?} at {}", wanted.name, wanted.path);
             return Err(Problem::new("invalid_output", text));
         }
-        let blob =
-            agent.blobs.store_path(&path).map_err(machine_problem("could not save outputs"))?;
+        let blob = match staged.manifest(&wanted.name, &path, agent).map_err(staging::problem)? {
+            Some(blob) => blob,
+            None => {
+                agent.blobs.store_path(&path).map_err(machine_problem("could not save outputs"))?
+            }
+        };
         outputs.insert(wanted.name.clone(), blob);
     }
     let bytes = serde_json::to_vec(&result).unwrap_or_default();
@@ -870,10 +921,16 @@ fn save_outputs(agent: &Agent, order: &JobOrder, work: &Work, result: Value) -> 
     let record =
         BlobSource { sha256, size, kind: "file".into(), link: None, file_links: BTreeMap::new() };
     for blob in outputs.values().chain([&record]) {
-        agent.blobs.publish(blob, job, &|| agent.expired()).map_err(|error| {
-            let refused = error.kind() == io::ErrorKind::InvalidInput;
-            Problem::new(if refused { "invalid_output" } else { "transfer" }, error.to_string())
-        })?;
+        agent.blobs.publish(blob, job, &|| handle.staging.interrupted(agent, handle)).map_err(
+            |error| {
+                if let Some(stop) = handle.stopping() {
+                    return stopped(&stop);
+                }
+                let refused =
+                    handle.staging.active() || error.kind() == io::ErrorKind::InvalidInput;
+                Problem::new(if refused { "invalid_output" } else { "transfer" }, error.to_string())
+            },
+        )?;
     }
     Ok((json!(record), outputs))
 }
@@ -1024,8 +1081,8 @@ impl Agent {
         &self,
         setup: Option<&EnvironmentSetup>,
         fallback: &[String],
-    ) -> Result<Vec<String>, Problem> {
-        let Some(setup) = setup else { return Ok(fallback.to_vec()) };
+    ) -> Result<(Vec<String>, &'static str), Problem> {
+        let Some(setup) = setup else { return Ok((fallback.to_vec(), "system")) };
         let _one_at_a_time = self.setting_up.lock().unwrap();
         // Layer B: verify pre-baked venv `.sendit-env.json` against exact lockfile SHA-256.
         if let (Some(baked), Some(expected_lock)) = (&setup.baked_venv, &setup.lock_sha256) {
@@ -1036,8 +1093,12 @@ impl Agent {
                 && let Ok(raw) = fs::read_to_string(&meta_path)
                 && let Ok(meta) = serde_json::from_str::<Value>(&raw)
                 && meta["lock_sha256"].as_str() == Some(expected_lock.as_str())
+                && setup
+                    .python_version
+                    .as_ref()
+                    .is_none_or(|v| meta["python"].as_str() == Some(v.as_str()))
             {
-                return Ok(vec![py_path.to_string_lossy().into_owned()]);
+                return Ok((vec![py_path.to_string_lossy().into_owned()], "baked"));
             }
             eprintln!(
                 "baked_image is stale or missing for current lockfile; falling back to runtime install — run 'sendit image bake' to update"
@@ -1058,7 +1119,10 @@ impl Agent {
                 && setup.lock_sha256.as_ref().is_none_or(|want| marker.trim() == want.as_str())
                 && shared_env.join(&setup.python).is_file()
             {
-                return Ok(vec![shared_env.join(&setup.python).to_string_lossy().into_owned()]);
+                return Ok((
+                    vec![shared_env.join(&setup.python).to_string_lossy().into_owned()],
+                    "cached",
+                ));
             }
         }
         let target_folder = cache_root
@@ -1070,7 +1134,8 @@ impl Agent {
         } else {
             target_folder.join(".ready")
         };
-        if !ready.exists() {
+        let installed = !ready.exists();
+        if installed {
             let local = machine_problem("could not build the environment");
             let staging = if cache_root.is_some() {
                 target_folder.parent().unwrap_or(&self.dir).join(format!(
@@ -1126,18 +1191,38 @@ impl Agent {
                 fs::write(&ready, marker_body).map_err(&local)?;
             }
         }
-        Ok(vec![target_folder.join(&setup.python).to_string_lossy().into_owned()])
+        let interpreter = target_folder.join(&setup.python);
+        if !interpreter.is_file()
+            || !fs::read_to_string(&ready)
+                .is_ok_and(|s| s.trim() == setup.lock_sha256.as_deref().unwrap_or(""))
+        {
+            return Err(Problem::new("preflight", "environment lock or interpreter mismatch"));
+        }
+        Ok((
+            vec![interpreter.to_string_lossy().into_owned()],
+            if installed { "installed" } else { "cached" },
+        ))
     }
 
     /// Run the self-test that a machine must pass before it gets work.
-    pub fn check(&self, plan: &Preparation) -> Result<String, Problem> {
+    pub fn check(&self, plan: &Preparation) -> Result<(String, Value), Problem> {
         let code = plan
             .code
             .as_ref()
             .map(|blob| self.unpack(blob))
             .transpose()
             .map_err(|error| Problem::new("transfer", error.to_string()))?;
-        let python = self.python(plan.setup.as_ref(), &plan.python)?;
+        let start = clock::steady();
+        let (python, source) = self.python(plan.setup.as_ref(), &plan.python)?;
+        let setup = plan.setup.as_ref();
+        let runtime = json!({
+            "source":source,
+            "lock_sha256": setup.and_then(|s|s.lock_sha256.as_ref()),
+            "python": setup.and_then(|s|s.python_version.as_ref()),
+            "fallback": setup.is_some_and(|s| s.baked_venv.is_some()) && source!="baked",
+            "setup_seconds": clock::steady()-start,
+            "capabilities":crate::telemetry::CAPABILITIES,
+        });
         if let Some(saved) = &plan.compiled {
             // Only a head start. Without it the first job compiles as usual.
             let _ = self.compiled.restore(&self.blobs, saved);
@@ -1147,7 +1232,7 @@ impl Agent {
             words.splice(0..1, python);
         }
         if words.is_empty() {
-            return Ok(String::new());
+            return Ok((String::new(), runtime));
         }
         let mut command = Command::new(&words[0]);
         command.args(&words[1..]).env_clear();
@@ -1162,7 +1247,7 @@ impl Agent {
         }
         let (ok, text) = run_command(command, plan.timeout)?;
         if ok {
-            return Ok(tail(&text));
+            return Ok((tail(&text), runtime));
         }
         Err(Problem {
             kind: "preflight",

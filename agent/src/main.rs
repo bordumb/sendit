@@ -9,6 +9,7 @@ mod jobs;
 mod machine;
 mod seal;
 mod server;
+mod telemetry;
 mod wire;
 
 use agent::{Agent, Options, socket_path};
@@ -64,7 +65,10 @@ fn main() {
         "seal" | "unseal" => seal_or_open(&command, &options),
         "version" => {
             let version = env!("CARGO_PKG_VERSION");
-            println!("{}", json!({ "version": version, "protocol": wire::PROTOCOL }));
+            println!(
+                "{}",
+                json!({ "version": version, "protocol": wire::PROTOCOL, "timing": telemetry::MARKER, "capabilities": telemetry::CAPABILITIES })
+            );
             Ok(())
         }
         _ => {

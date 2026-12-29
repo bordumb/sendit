@@ -81,6 +81,7 @@ class EnvironmentSetup(DomainModel):
     cache_dir: str | None = None
     uv_cache: bool = False
     baked_venv: str | None = None
+    python_version: str | None = None
 
 
 class JobOrder(DomainModel):

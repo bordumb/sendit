@@ -1,0 +1,259 @@
+{
+  "base_revision": "86adcce23d8d73801cec05e2dc2921d67d107d63",
+  "helper": {
+    "capabilities": [
+      "phase_v1",
+      "runtime_v1",
+      "ranges_v1",
+      "stage_output"
+    ],
+    "protocol": 1,
+    "timing": "sendit-timing-v1",
+    "version": "0.1.0"
+  },
+  "helper_sha256": "8323dd1680444a9758a2e274958fd2d7a2eb668c5237b49326d4ff03b057771b",
+  "uv_lock": "2722dafc3183fb98087ef8e847b5170e93c18843cbd89b9cb59a2a3c54392280",
+  "cargo_lock": "9a366ab3146d1e5f7d2c9a83794434e4219aba6fbb3f58b1aee1931831248822",
+  "producer_sha256": "a0f978316ff07afcd42646ee8d1ed55241fb282643e1a15063eb94f40ffa6266",
+  "provider": "local, private relay, empty store, fresh coordinator",
+  "threads": "one producer, one uploader per staged job",
+  "window": 2,
+  "usd": 0,
+  "gpus": 0,
+  "vram": null,
+  "image": null,
+  "platform": "macOS-27.4-arm64-arm-64bit-Mach-O",
+  "cpus": 10,
+  "python": "3.13.5",
+  "seed": 1,
+  "compute_delay": 0.16,
+  "samples": [
+    {
+      "pair": 1,
+      "mode": "serial",
+      "delay": 0.0,
+      "cpu_seconds": 0.20203600000000005,
+      "seconds": 2.5449198340065777,
+      "job_seconds": 1.4620589999831282,
+      "finalization_seconds": 0.5827669999562204,
+      "overlap_seconds": 0,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 76.578125
+    },
+    {
+      "pair": 1,
+      "mode": "staged",
+      "delay": 0.0,
+      "cpu_seconds": 0.17656899999999998,
+      "seconds": 2.105356040992774,
+      "job_seconds": 1.0359210000024177,
+      "finalization_seconds": 0.16669499996351078,
+      "overlap_seconds": 0.08335199992870912,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 74.3125
+    },
+    {
+      "pair": 2,
+      "mode": "staged",
+      "delay": 0.0,
+      "cpu_seconds": 0.17817100000000002,
+      "seconds": 1.994977750000544,
+      "job_seconds": 0.9985960000194609,
+      "finalization_seconds": 0.11793299997225404,
+      "overlap_seconds": 0.12256300001172349,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 74.75
+    },
+    {
+      "pair": 2,
+      "mode": "serial",
+      "delay": 0.0,
+      "cpu_seconds": 0.191033,
+      "seconds": 2.3316955830086954,
+      "job_seconds": 1.3258359999745153,
+      "finalization_seconds": 0.44222699996316805,
+      "overlap_seconds": 0,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 72.734375
+    },
+    {
+      "pair": 3,
+      "mode": "serial",
+      "delay": 0.0,
+      "cpu_seconds": 0.20035000000000003,
+      "seconds": 2.4086286250385456,
+      "job_seconds": 1.3053430000436492,
+      "finalization_seconds": 0.4462829999974929,
+      "overlap_seconds": 0,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 76.015625
+    },
+    {
+      "pair": 3,
+      "mode": "staged",
+      "delay": 0.0,
+      "cpu_seconds": 0.21465999999999996,
+      "seconds": 2.1707829170045443,
+      "job_seconds": 1.089505999989342,
+      "finalization_seconds": 0.14348100003553554,
+      "overlap_seconds": 0.1567949999589473,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 75.40625
+    },
+    {
+      "pair": 1,
+      "mode": "serial",
+      "delay": 0.12,
+      "cpu_seconds": 0.15503600000000006,
+      "seconds": 3.0898745830054395,
+      "job_seconds": 1.9907780000357889,
+      "finalization_seconds": 1.1939499999862164,
+      "overlap_seconds": 0,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 71.5625
+    },
+    {
+      "pair": 1,
+      "mode": "staged",
+      "delay": 0.12,
+      "cpu_seconds": 0.17542800000000003,
+      "seconds": 2.733181042014621,
+      "job_seconds": 1.5002059999969788,
+      "finalization_seconds": 0.36218200001167133,
+      "overlap_seconds": 0.4895230000256561,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 72.125
+    },
+    {
+      "pair": 2,
+      "mode": "staged",
+      "delay": 0.12,
+      "cpu_seconds": 0.20814699999999997,
+      "seconds": 2.8479345419909805,
+      "job_seconds": 1.5138529999530874,
+      "finalization_seconds": 0.4212700000498444,
+      "overlap_seconds": 0.48889799998141825,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 71.6875
+    },
+    {
+      "pair": 2,
+      "mode": "serial",
+      "delay": 0.12,
+      "cpu_seconds": 0.16507899999999998,
+      "seconds": 3.155643667036202,
+      "job_seconds": 2.002187000005506,
+      "finalization_seconds": 1.209013999963645,
+      "overlap_seconds": 0,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 70.640625
+    },
+    {
+      "pair": 3,
+      "mode": "serial",
+      "delay": 0.12,
+      "cpu_seconds": 0.22706100000000007,
+      "seconds": 3.3975596660166048,
+      "job_seconds": 2.097459999960847,
+      "finalization_seconds": 1.239828999969177,
+      "overlap_seconds": 0,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 71.5
+    },
+    {
+      "pair": 3,
+      "mode": "staged",
+      "delay": 0.12,
+      "cpu_seconds": 0.24060000000000004,
+      "seconds": 3.2077086250064895,
+      "job_seconds": 1.6594530000002123,
+      "finalization_seconds": 0.4194460000144318,
+      "overlap_seconds": 0.4918630000320263,
+      "bytes": 4194304,
+      "sha256": "3c5ddf0b0e2a693725471f99fe0f69f84a6411e29000e43be39417c3dd8a2569",
+      "decision": 1,
+      "attempts": 2,
+      "failures": 0,
+      "peak_rss_mib": 73.859375
+    }
+  ],
+  "seconds": {
+    "serial_0s": {
+      "median": 2.4086286250385456,
+      "range": [
+        2.3316955830086954,
+        2.5449198340065777
+      ],
+      "overlap_median": 0
+    },
+    "staged_0s": {
+      "median": 2.105356040992774,
+      "range": [
+        1.994977750000544,
+        2.1707829170045443
+      ],
+      "overlap_median": 0.12256300001172349
+    },
+    "serial_0.12s": {
+      "median": 3.155643667036202,
+      "range": [
+        3.0898745830054395,
+        3.3975596660166048
+      ],
+      "overlap_median": 0
+    },
+    "staged_0.12s": {
+      "median": 2.8479345419909805,
+      "range": [
+        2.733181042014621,
+        3.2077086250064895
+      ],
+      "overlap_median": 0.4895230000256561
+    }
+  },
+  "resources": "coordinator process only, including fixture and imports"
+}

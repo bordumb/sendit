@@ -4,6 +4,7 @@ Standard library only, Python 3.9 and later. It talks to the agent over a local 
 so anything the experiment prints is only ever a log line.
 """
 
+import contextlib
 import errno
 import hashlib
 import importlib
@@ -19,6 +20,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 
 MAX_RESULT_BYTES = 1024 * 1024
 _MEMORY_SIGNS = ("out of memory", "resource_exhausted", "cuda_error_out_of_memory")
@@ -289,6 +291,9 @@ class Agent:
         self._socket.connect(path)
         self._reader = self._socket.makefile("r", encoding="utf-8")
         self._lock = threading.Lock()
+        self._output_lock = threading.Lock()
+        self._staged = threading.Event()
+        self._stage_error = None
         self._saved = threading.Event()
         self._save_error = None
         self.due = threading.Event()
@@ -319,9 +324,21 @@ class Agent:
                 self.stopping.set()
                 if message.get("checkpoint"):
                     self.due.set()
+            elif message["type"] == "output_staged":
+                self._stage_error = message.get("error")
+                self._staged.set()
             elif message["type"] == "checkpoint_saved":
                 self._save_error = message.get("error")
                 self._saved.set()
+
+    def stage(self, **message):
+        """Wait for the snapshot and a free upload slot, not the network transfer."""
+        with self._output_lock:
+            self._staged.clear()
+            self.send(**message)
+            self._staged.wait()
+            if self._stage_error:
+                raise OSError("could not stage output: %s" % self._stage_error)
 
     def save(self, path, step, phase="", stop_after=False):
         self._saved.clear()
@@ -347,6 +364,55 @@ def _clean_values(values, prefix="log"):
             has_non_finite = True
         cleaned[str(name)] = value
     return cleaned, has_non_finite
+
+
+_PHASES = frozenset(("training", "evaluation", "warmup", "encoding", "verification",
+                     "analysis", "wait", "finalization", "artifact_transfer"))
+
+
+def _clock():
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
+def _phase_timer(scratch, rank):
+    local = threading.local()
+    lock = threading.Lock()
+    index = 0
+    output = None
+    path = os.path.join(os.path.dirname(os.path.abspath(scratch)), "phase-%d.jsonl" % rank)
+
+    @contextlib.contextmanager
+    def phase(name, *, bytes=None, items=None):
+        nonlocal index, output
+        if name not in _PHASES:
+            raise ValueError("unsupported timing phase")
+        for counter in (bytes, items):
+            if counter is not None and (type(counter) is not int or not 0 <= counter < 2**63):
+                raise ValueError("phase counters require nonnegative integers")
+        with lock:
+            index += 1
+            ident = index
+        parent = getattr(local, "current", None)
+        local.current = ident
+        start = _clock()
+        ok = False
+        try:
+            yield
+            ok = True
+        finally:
+            end = _clock()
+            local.current = parent
+            if ident <= 1025:
+                event = dict(name=name, start=start, end=end, id=ident, parent=parent,
+                             bytes=bytes, items=items, ok=ok)
+                # Keep failures in optional timing I/O from masking an experiment error.
+                with lock, contextlib.suppress(OSError):
+                    if output is None:
+                        output = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND |
+                                         os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                        weakref.finalize(local, os.close, output)
+                    os.write(output, (json.dumps(event) + "\n").encode("ascii"))
+    return phase
 
 
 def build_context(order, agent, rank):
@@ -481,6 +547,22 @@ def build_context(order, agent, rank):
         if main:
             agent.save(path, step_i, phase=phase, stop_after=hit_test_stop)
 
+    def declare_output(output, part_ids):
+        """Declare a directory output and its ordered relative file names."""
+        if not main:
+            raise ValueError("only rank zero can stage outputs")
+        if not isinstance(part_ids, (list, tuple)):
+            raise TypeError("part_ids must be an ordered list or tuple")
+        agent.stage(type="declare_output", output=output, ids=part_ids)
+
+    def stage_output(output, part_id, path):
+        """Submit a closed file. Keep it unchanged in the output directory."""
+        if not main:
+            raise ValueError("only rank zero can stage outputs")
+        agent.stage(
+            type="stage_output", output=output, id=part_id, path=os.path.abspath(os.fspath(path))
+        )
+
     helper = CheckpointHelper(order, checkpoint_due, save_checkpoint)
 
     context = {
@@ -511,8 +593,13 @@ def build_context(order, agent, rank):
         stopping=stopping,
         save_checkpoint=save_checkpoint,
         checkpoint=helper,
+        phase=_phase_timer(order["scratch_dir"], rank.get("local_rank", 0)),
         distributed=rank,
     )
+    # A multi-node result must wait for the other machines' success. Keep the
+    # ordinary final-directory path available, just as on older helpers.
+    if rank.get("nodes", 1) == 1:
+        context.update(declare_output=declare_output, stage_output=stage_output)
     return context, _flush_pending
 
 
@@ -603,10 +690,8 @@ def main():
             agent.send(type="result", result=result)
         return 0
     except BaseException as error:  # The agent must hear about every way of failing.
-        try:
+        with contextlib.suppress(Exception):
             flush_live()
-        except Exception:
-            pass
         text = traceback.format_exc()
         print(text, file=sys.stderr, flush=True)
         agent.send(

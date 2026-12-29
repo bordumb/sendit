@@ -212,7 +212,9 @@ def _run_economics(run: RunState) -> tuple[float, float | None, float | None]:
         avg_job = sum(done_durs) / len(done_durs)
         parallel = max(1, len(running))
         est_seconds = round(((len(running) + len(waiting)) / parallel) * avg_job, 1)
-    est_usd = round(burn * est_seconds / 3600.0, 4) if est_seconds is not None and burn > 0 else None
+    est_usd = (
+        round(burn * est_seconds / 3600.0, 4) if est_seconds is not None and burn > 0 else None
+    )
     return round(burn, 4), est_seconds, est_usd
 
 
@@ -272,8 +274,15 @@ def job_view(run: RunState, state: JobState, now: float | None = None) -> dict[s
         and {key: failure.get(key) for key in ("kind", "message", "traceback", "reason")},
         "values": visible_values(run, state),
         "usage": (state.result or {}).get("usage"),
+        "transfers": (state.result or {}).get("transfers", []),
         "resources": state.job.resources.model_dump(mode="json"),
     }
+    if scores_hidden(run) and item["transfers"]:
+        item["transfers"] = [
+            {k: v for k, v in row.items() if k != "sha256"} for row in item["transfers"]
+        ]
+    if scores_hidden(run) and item["usage"]:
+        item["usage"] = {k: v for k, v in item["usage"].items() if k != "telemetry"}
     if live := visible_live(run, state, now):
         item["live"] = live
     if bad := visible_non_finite(run, state):
@@ -319,6 +328,7 @@ def node_view(node: NodeInfo, now: float | None = None) -> dict[str, Any]:
         "released_at": node.released_at,
         "boot_seconds": node.boot_seconds,
         "prepare_seconds": node.prepare_seconds,
+        "runtime": node.runtime,
         "reason": node.reason,
         "no_stock": node.no_stock,
     }
@@ -338,7 +348,9 @@ def run_detail(run: RunState, now: float, note: str = "") -> dict[str, Any]:
         "job_list": [job_view(run, state, now) for state in run.jobs.values()],
         "machines": [node_view(node, now) for node in run.nodes.values()],
         "environment": {
-            "lock_sha256": run.submission.environment.lock_sha256 if run.submission.environment else None,
+            "lock_sha256": run.submission.environment.lock_sha256
+            if run.submission.environment
+            else None,
             "python": run.document.environment.python,
             "image": run.document.environment.image,
             "baked": bool(run.document.environment.baked_image),

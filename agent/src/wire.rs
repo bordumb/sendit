@@ -77,6 +77,8 @@ pub struct EnvironmentSetup {
     pub uv_cache: bool,
     #[serde(default)]
     pub baked_venv: Option<String>,
+    #[serde(default)]
+    pub python_version: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]

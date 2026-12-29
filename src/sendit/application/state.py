@@ -93,6 +93,7 @@ class NodeInfo:
     local: bool = False
     boot_seconds: float | None = None
     prepare_seconds: float | None = None
+    runtime: dict[str, Any] = field(default_factory=dict)
     connected_at: float | None = None
     ready_at: float | None = None
     live: dict[str, Any] = field(default_factory=dict)
@@ -285,6 +286,7 @@ def _node_ready(run: RunState, entry: Entry, data: dict[str, Any]) -> None:
     node.hardware = data["hardware"]
     node.boot_seconds = data.get("boot_seconds")
     node.prepare_seconds = data.get("prepare_seconds")
+    node.runtime = data.get("runtime", {})
     node.ready_at = data.get("ready_at", entry.time)
     run.preflight_passed += 1
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -62,21 +62,23 @@ class CommitStore:
         commit = self.load(job_id)
         if commit is None:
             return None
-        refs = (commit.record, *commit.outputs.values())
-        return commit if all(self.blobs.has(ref.sha256) for ref in refs) else None
+        return commit if all(self.blobs.has(sha) for sha in self._files(commit)) else None
 
-    def save(self, commit: Commit) -> CommitOutcome:
+    def save(self, commit: Commit, *, current: Callable[[], bool] | None = None) -> CommitOutcome:
         """Check every file, then publish the record. Safe to repeat after a crash.
 
         The first valid commit wins. A later, different result is reported and not saved.
 
         Raises:
             MissingBlobError: If a referenced file is missing or damaged.
+            OSError: If the attempt lost ownership during verification.
         """
         for sha256 in self._files(commit):
             if not self.blobs.verify(sha256):
                 raise MissingBlobError(f"{commit.job_key}: file {sha256} is missing or damaged")
         data = commit.model_dump_json(indent=2).encode()
+        if current is not None and not current():
+            raise OSError("the staged attempt is no longer current")
         if self.blobs.put_record(self._name(commit.job_id), data, only_if_absent=True):
             return CommitOutcome.SAVED
         existing = self.load(commit.job_id)
@@ -98,10 +100,18 @@ def read_tree(blobs: BlobStorePort, ref: BlobRef) -> dict[str, BlobRef]:
         MissingBlobError: If the folder manifest cannot be read or parsed.
     """
     try:
-        raw = json.loads(blobs.read(ref.sha256))
-        files = raw["files"]
-        return {
-            item["path"]: BlobRef(sha256=item["sha256"], size=item["size"]) for item in files
-        }
+        data = blobs.read(ref.sha256)
+        if len(data) != ref.size:
+            raise ValueError("wrong folder manifest length")
+        files = json.loads(data)["files"]
+        if not isinstance(files, list):
+            raise ValueError("invalid directory listing")
+        parts: dict[str, BlobRef] = {}
+        for item in files:
+            name = item["path"]
+            if not isinstance(name, str) or name in parts or set(name.split("/")) & {"", ".", ".."}:
+                raise ValueError("unsafe or duplicate folder entry")
+            parts[name] = BlobRef(sha256=item["sha256"], size=item["size"])
+        return parts
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise MissingBlobError(f"folder manifest {ref.sha256[:12]} is unreadable: {exc}") from exc

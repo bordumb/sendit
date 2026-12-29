@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -54,6 +55,7 @@ from .state import (
     rebuild,
 )
 from .submission import Submission
+from .timing import transfer
 from .versions import hardware_record
 
 _log = logging.getLogger(__name__)
@@ -192,6 +194,7 @@ class RunKeeper:
         self._reports: dict[str, NodeReport] = {}
         self._seen: set[str] = set()
         self._checking: set[str] = set()
+        self._transfers: dict[tuple[str, int], list[dict[str, Any]]] = {}
         self._ending: dict[tuple[str, str, int], Running] = {}
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"provider-{run.id}")
         self._describing: Future[dict[str, NodeReport]] | None = None
@@ -452,7 +455,7 @@ class RunKeeper:
             blobs=self._tools.blobs,
             epoch=self._epoch,
             since=self._tools.ledger.get_cursor(node.name),
-            finish=self._save,
+            finish=lambda event: self._save(event, node.name),
             shared_store=self._node_traits(node).shared_store,
             relay=self._tools.relay,
             clock=self._tools.monotonic,
@@ -572,14 +575,44 @@ class RunKeeper:
         if node.status is not NodeStatus.REQUESTED or session.hello is None:
             return
         self._checking.discard(name)
+        runtime: dict[str, Any] | None = event.data.get("runtime")
+        lock = self.run.submission.environment
+        if (
+            event.data["ok"]
+            and runtime is not None
+            and lock
+            and (
+                runtime.get("lock_sha256") != lock.lock_sha256
+                or runtime.get("python") != self.run.document.environment.python
+                or runtime.get("source") not in ("installed", "cached", "baked")
+            )
+        ):
+            # Apply the same retirement and fleet stop rules as other failed preflights.
+            event = event.model_copy(
+                update={
+                    "data": dict(
+                        ok=False,
+                        kind="preflight",
+                        message="effective environment mismatch",
+                        output="",
+                    )
+                }
+            )
         if event.data["ok"]:
             report = self._reports[name]
+            runtime = dict(runtime or {"source": "unknown"}, agent_version=session.hello.version)
+            if runtime.get("fallback"):
+                runtime["fallback_reason"] = "missing or incompatible baked environment"
+            if runtime.get("source") == "installed" and self.run.target.cache:
+                runtime["volume_miss"] = True
             shape = self._shape(session.hello, local=node.local)
             if node.local:
                 cpu_jobs = [
                     s.job.resources
                     for s in self.run.jobs.values()
-                    if not s.status.final and s.job.resources.gpus == 0 and s.job.resources.nodes == 1
+                    if not s.status.final
+                    and s.job.resources.gpus == 0
+                    and s.job.resources.nodes == 1
                 ]
                 if any(not shape.fits(need) for need in cpu_jobs):
                     reason = "local machine lacks CPUs/RAM for remaining CPU stages"
@@ -590,7 +623,9 @@ class RunKeeper:
             hardware = session.hello.hardware.model_dump(mode="json")
             hardware["address"] = report.address
             ceiling = 0.0 if node.local else (lease.hourly(node.gpus) if lease else 0.0)
-            hourly = 0.0 if node.local else (ceiling if report.hourly_usd is None else report.hourly_usd)
+            hourly = (
+                0.0 if node.local else (ceiling if report.hourly_usd is None else report.hourly_usd)
+            )
             now = self._tools.clock()
             connected = self._connected_at.get(name, node.requested_at)
             boot_s = round(max(0.0, connected - node.requested_at), 2)
@@ -605,6 +640,7 @@ class RunKeeper:
                     "hardware": hardware,
                     "boot_seconds": boot_s,
                     "prepare_seconds": prep_s,
+                    "runtime": runtime,
                     "ready_at": now,
                 },
             )
@@ -652,7 +688,9 @@ class RunKeeper:
             return False
         if not all(s.job.resources.gpus == 0 and s.job.resources.nodes == 1 for s in unfinished):
             return False
-        if self._driver is not None and any(st.resources.gpus > 0 for st in self.run.document.stages):
+        if self._driver is not None and any(
+            st.resources.gpus > 0 for st in self.run.document.stages
+        ):
             return False
         if self.run.target.cpu_stages == "local":
             return True
@@ -674,9 +712,7 @@ class RunKeeper:
         if not self._should_offload_cpu_now():
             return
         live_local = [
-            n
-            for n in self.run.live_nodes()
-            if n.local and n.status is not NodeStatus.RETIRED
+            n for n in self.run.live_nodes() if n.local and n.status is not NodeStatus.RETIRED
         ]
         if live_local:
             return
@@ -750,9 +786,7 @@ class RunKeeper:
             return
         target = self.run.target
         active = [
-            n
-            for n in self.run.live_nodes()
-            if n.status is not NodeStatus.RETIRED and not n.local
+            n for n in self.run.live_nodes() if n.status is not NodeStatus.RETIRED and not n.local
         ]
         have = sum(target.weight(n.gpus) for n in active)
         requested = self.run.requested()
@@ -870,7 +904,9 @@ class RunKeeper:
         lease, cap = self.run.target.lease, self.run.submission.max_usd
         if lease is None or cap is None or cap >= lease.max_budget_usd:
             return lease
-        smallest_gpus = min(self.run.target.sizes) if self.run.target.sizes else self.run.target.node.gpus
+        smallest_gpus = (
+            min(self.run.target.sizes) if self.run.target.sizes else self.run.target.node.gpus
+        )
         rate = lease.hourly(smallest_gpus)
         updates: dict[str, Any] = {"max_budget_usd": cap}
         if rate > 0:
@@ -1086,12 +1122,35 @@ class RunKeeper:
 
     # News from agents
 
+    def _transfer(self, name: str, sample: dict[str, Any]) -> None:
+        job, attempt = sample.get("job_id"), sample.get("attempt")
+        if not isinstance(job, str) or not isinstance(attempt, int):
+            return
+        state = self.run.jobs.get(job)
+        if not state or state.attempt != attempt or state.status is not JobStatus.RUNNING:
+            return
+        if row := transfer(sample):
+            rows = self._transfers.setdefault((job, attempt), [])
+            if len(rows) < 1024:
+                # Match actual smoke uploads to the export. Profiles strip this digest.
+                digest = sample.get("sha256")
+                if (
+                    self.run.submission.purpose == "smoke"
+                    and row["ok"]
+                    and isinstance(digest, str)
+                    and re.fullmatch("[0-9a-f]{64}", digest)
+                ):
+                    row["sha256"] = digest
+                rows.append({"node": name, **row})
+
     def _hear(self) -> None:
         for name, session in list(self._sessions.items()):
             latest = 0
             for heard in session.take():
                 if heard.refused is not None:
                     self._refused(session, heard.refused.op, heard.refused.args)
+                elif heard.transfer:
+                    self._transfer(name, heard.transfer or {})
                 elif heard.event is not None:
                     self._handle(session, heard.event, heard.outcome)
                     latest = heard.event.seq
@@ -1115,6 +1174,11 @@ class RunKeeper:
             self.record(EntryType.COMPILED_SAVED, data)
             return
         if event.job_id is None or event.attempt is None:
+            return
+        if event.type == "blob_sent":
+            self._transfer(
+                name, {**event.data, "job_id": event.job_id, "attempt": event.attempt, "ok": True}
+            )
             return
         if event.type == "compiled" and event.data["new_files"] and session.hello:
             self._programs.ask(self._program_key(session.hello), name)
@@ -1262,7 +1326,11 @@ class RunKeeper:
             step_note = f" at step {step}" if step is not None else ""
             for metric_name, raw_val in (point.get("values") or {}).items():
                 spec = specs.get(str(metric_name))
-                if spec is None or isinstance(raw_val, bool) or not isinstance(raw_val, int | float):
+                if (
+                    spec is None
+                    or isinstance(raw_val, bool)
+                    or not isinstance(raw_val, int | float)
+                ):
                     continue
                 val = float(raw_val)
                 if not math.isfinite(val):
@@ -1352,6 +1420,7 @@ class RunKeeper:
                 "exclusive": decision.exclusive,
                 "blames_machine": kind.blames_machine or kind is FailureKind.TRANSFER,
                 "reason": decision.reason,
+                "transfers": self._transfers.pop((job.id, attempt), []),
                 **extra,
             },
         )
@@ -1373,7 +1442,7 @@ class RunKeeper:
         else:
             self.record(EntryType.JOB_FAILED, {**facts, "reason": decision.reason, **extra})
 
-    def _save(self, event: AgentEvent) -> dict[str, Any]:
+    def _save(self, event: AgentEvent, machine: str = "") -> dict[str, Any]:
         """Check and commit a result. Runs on the machine's own thread."""
         state = self.run.jobs.get(event.job_id or "")
         if state is None:
@@ -1410,13 +1479,35 @@ class RunKeeper:
                 "error": f"{state.job.key}: malformed finish event: {exc}",
                 "kind": FailureKind.INVALID_OUTPUT.value,
             }
+        usage = event.data.get("usage") or {}
+        staged = bool(usage.get("staging"))
+        failure = FailureKind.INVALID_OUTPUT if staged else FailureKind.TRANSFER
+
+        def current() -> bool:
+            # The private store can take seconds to verify. Recheck the owner
+            # immediately before making a reusable commit visible.
+            session = self._sessions.get(machine)
+            return (
+                usage.get("staging_epoch") == self._epoch
+                and state.status is JobStatus.RUNNING
+                and state.attempt == event.attempt
+                and len(state.places) == 1
+                and state.places[0].node == machine
+                and session is not None
+                and not session.deposed
+                and state.job.id not in self._stopped
+                and not self.run.cancelled
+                and not self.run.draining
+            )
+
+        if staged and set(commit.outputs) != {output.name for output in state.job.outputs}:
+            return {
+                "error": "staged outputs differ from the declared outputs",
+                "kind": FailureKind.INVALID_OUTPUT.value,
+            }
         try:
-            outcome = self._commits.save(commit)
-            kept = self._commits.load(commit.job_id) or commit
-        except OSError as exc:
-            return {"error": str(exc), "kind": FailureKind.TRANSFER.value}
-        try:
-            values, bad = self._read_record_numbers(kept)
+            # Read this attempt before publication, even if an older commit wins reuse.
+            values, bad = self._read_record_numbers(commit)
         except OSError as exc:
             return {"error": str(exc), "kind": FailureKind.TRANSFER.value}
         except ValueError as exc:
@@ -1424,6 +1515,11 @@ class RunKeeper:
                 "error": f"{state.job.key}: result record is not valid JSON: {exc}",
                 "kind": FailureKind.INVALID_OUTPUT.value,
             }
+        try:
+            outcome = self._commits.save(commit, current=current if staged else None)
+            kept = self._commits.load(commit.job_id) or commit
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc), "kind": failure.value}
         saved: dict[str, Any] = {
             "outcome": outcome.value,
             "commit": kept.digest(),
@@ -1487,11 +1583,12 @@ class RunKeeper:
         done_payload: dict[str, Any] = {
             "job_id": state.job.id,
             "attempt": event.attempt,
-            "commit": outcome["commit"],
+            # The retained commit controls reuse. This event describes the actual attempt.
+            "commit": outcome["other"],
+            "transfers": self._transfers.pop((state.job.id, state.attempt), []),
             "record": blob(data["record"]).model_dump(mode="json"),
             "outputs": {
-                name: blob(item).model_dump(mode="json")
-                for name, item in data["outputs"].items()
+                name: blob(item).model_dump(mode="json") for name, item in data["outputs"].items()
             },
             "values": outcome["values"],
             "usage": sanitize_non_finite(data["usage"]),
@@ -1529,6 +1626,7 @@ class RunKeeper:
     def cancel(self, job_ids: Iterable[str], reason: str, actor: Actor) -> None:
         """Stop chosen jobs, or the whole run when none are named."""
         chosen = list(job_ids)
+        self._stopped.update(chosen)
         self.record(EntryType.CANCEL_REQUESTED, {"jobs": chosen, "reason": reason}, actor)
         for state in self.run.jobs.values():
             if chosen and state.job.id not in chosen:

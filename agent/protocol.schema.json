@@ -256,6 +256,18 @@
           "title": "Python",
           "type": "string"
         },
+        "python_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Python Version"
+        },
         "uv_cache": {
           "default": false,
           "title": "Uv Cache",

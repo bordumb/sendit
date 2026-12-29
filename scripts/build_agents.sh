@@ -33,6 +33,13 @@ WRAP
         ;;
     *) cargo build --release --quiet --target "$target" ;;
     esac
-    cp "target/$target/release/sendit-agent" "$bin/sendit-agent-$target"
+    # Never overwrite a running executable in place. macOS can retain the old
+    # code signature for that inode and terminate even newly launched workers.
+    tmp=$(mktemp -d "$bin/.build.XXXXXXXX")
+    trap 'rm -f "$tmp/agent"; rmdir "$tmp"' EXIT
+    cp "target/$target/release/sendit-agent" "$tmp/agent"
+    mv -f "$tmp/agent" "$bin/sendit-agent-$target"
+    rmdir "$tmp"
+    trap - EXIT
     echo "built $bin/sendit-agent-$target"
 done
