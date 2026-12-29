@@ -33,3 +33,7 @@ example and package run with the standard library.
 The package owns deterministic assembly, resource-bounded ordered work, exact parent-aware grouping with restoration, SF01 lossless array frames and cross-condition intersections of explicit per-unit outcomes. Existing standalone entry points resolve to the same source. The [library guide](../../research/README.md#share-work-without-changing-the-evidence) defines the contracts and limits.
 
 Run `tests/unit/test_research_helpers.py` together with the original assembly and throughput example suites. Include mismatched IDs, different passing sets with equal margins, changed query books, reset boundaries, duplicate observations, standalone copies, invalid lengths, worker failure and serial parity. Keep launch, transport, timing, hardware and study-specific scientific logic outside this package.
+
+### Schedule coverage
+
+Derive zero-based first and last positions from an ordered iterable of execution signatures. Accept independent expected signatures and additional stress steps. Validate actual checks and report missing indices. Regression tests include changed ordering, singleton signatures, absent patterns, extras and invalid IDs. Callers define each execution signature and the numerical assertions.

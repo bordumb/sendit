@@ -12,6 +12,7 @@ from .comparison import (
     joint_passes,
     matched_effects,
 )
+from .coverage import ScheduleCoverage, schedule_coverage
 from .framing import Layout, decode, encode
 from .plot import plot_effects
 from .prefix import Groups, Limits, group, ordered
@@ -19,28 +20,29 @@ from .replay import FrozenModelChanged, ReplayResult, replay
 from .scoring import Score, score_observation
 
 __all__ = [
+    "BinaryChanges",
+    "FrozenModelChanged",
+    "GroupEffect",
     "Groups",
     "Layout",
     "Limits",
+    "MatchedEffects",
+    "Pair",
+    "ReplayResult",
+    "ScheduleCoverage",
+    "Score",
+    "UnitEffect",
+    "align_pairs",
     "assemble",
+    "binary_changes",
     "decode",
     "encode",
     "group",
     "joint_passes",
-    "ordered",
-
-    "BinaryChanges",
-    "FrozenModelChanged",
-    "GroupEffect",
-    "MatchedEffects",
-    "Pair",
-    "ReplayResult",
-    "Score",
-    "UnitEffect",
-    "align_pairs",
-    "binary_changes",
     "matched_effects",
+    "ordered",
     "plot_effects",
     "replay",
+    "schedule_coverage",
     "score_observation",
 ]

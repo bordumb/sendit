@@ -90,3 +90,18 @@ assert common == ("B",)
 ```
 
 The legacy paths `scripts/parallel_assembly.py`, `examples/throughput/replay.py` and `examples/throughput/framing.py` are relative links to the standalone modules. Old checkout imports require symlink support. Copy file contents when vendoring a single module. Prefer the package for new studies and pin the exact source. Existing vendored copies retain their own version.
+
+## Derive smoke coverage from the schedule
+
+Generate the full ordered sequence of immutable execution signatures with the actual smoke seed. Supply an independent set of expected signatures so a missing case fails the check. The helper deduplicates coincident boundaries and stress checks. It never chooses the model inputs, error tolerances or pass criteria.
+
+```python
+from sendit_research import schedule_coverage
+
+coverage = schedule_coverage(["short", "long", "short", "short"],
+                             expected={"short", "long"}, extra=[2])
+assert coverage.steps == (0, 1, 2, 3)
+coverage.verify([0, 1, 2, 3])  # Supply recorded successful checks here.
+```
+
+Use the first and last occurrence of each signature to exercise initial capture and later reuse. When checking the output, reconstruct the schedule independently and pass the recorded step IDs to `verify`. An empty schedule, duplicate or invalid index, or missing check fails. An extra valid check is allowed.
