@@ -77,7 +77,7 @@ def start(folder: Path) -> None:
     """Start the supervisor in the background, unless one runs."""
     if _supervisor(folder) is None:
         with (folder / "coordinator.log").open("ab") as log:
-            subprocess.Popen(
+            supervisor = subprocess.Popen(
                 [sys.executable, "-m", _MODULE, "supervise", str(folder)],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -85,6 +85,18 @@ def start(folder: Path) -> None:
                 start_new_session=True,
                 cwd=folder,
             )
+        # SSH polls status as soon as this command returns. The spawned interpreter
+        # can still be importing modules and look stopped until it publishes its PID.
+        deadline = time.monotonic() + 10
+        pid = folder / "keeper/pid"
+        while supervisor.poll() is None:
+            if pid.is_file() and pid.read_text() == str(supervisor.pid):
+                return
+            if time.monotonic() >= deadline:
+                sys.exit("the supervisor did not publish its PID within 10 seconds")
+            time.sleep(0.02)
+        if _supervisor(folder) is None:
+            sys.exit(f"the supervisor exited before startup: {_tail(folder / 'coordinator.log')}")
 
 
 def stop(folder: Path) -> None:
