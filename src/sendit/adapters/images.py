@@ -101,15 +101,19 @@ def render_baked_dockerfile(
     return "\n".join(lines) + "\n"
 
 
-def load_baked_images(home_root: Path) -> list[dict[str, Any]]:
+def load_baked_images(home_root: Path, *, strict: bool = False) -> list[dict[str, Any]]:
     """Read locally recorded baked images from `.sendit/images.json`."""
     path = home_root / "images.json"
     if not path.is_file():
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if strict and (not isinstance(raw, list) or not all(isinstance(r, dict) for r in raw)):
+            raise ValueError("invalid image catalog")
         return [r for r in raw if isinstance(r, dict)] if isinstance(raw, list) else []
     except (OSError, ValueError):
+        if strict:
+            raise
         return []
 
 
@@ -256,6 +260,14 @@ def bake_image(
 
 def find_digest(image: str) -> str | None:
     """Ask a public registry which digest a tag means now. Returns the full pinned name."""
+    try:
+        return probe_digest(image)
+    except ValueError:
+        return None
+
+
+def probe_digest(image: str) -> str | None:
+    """Return None only for a missing manifest. Refuse unverifiable lookups before publishing."""
     name, _, tag = image.rpartition(":")
     if not name or "/" in tag:
         name, tag = image, "latest"
@@ -272,14 +284,18 @@ def find_digest(image: str) -> str | None:
             try:
                 with urllib.request.urlopen(request, timeout=10) as answer:
                     digest = answer.headers["Docker-Content-Digest"]
-                    return f"{name}@{digest}" if digest else None
+                    if not digest or not _DIGEST_RE.fullmatch(digest):
+                        raise ValueError("missing or invalid registry digest")
+                    return f"{name}@{digest}"
             except urllib.error.HTTPError as exc:
-                if exc.code != 401:
+                if exc.code == 404:
                     return None
+                if exc.code != 401:
+                    raise
                 asked = dict(_CHALLENGE.findall(exc.headers.get("WWW-Authenticate", "")))
                 query = f"?service={asked['service']}&scope=repository:{path}:pull"
                 with urllib.request.urlopen(asked["realm"] + query, timeout=10) as answer:
                     headers["Authorization"] = f"Bearer {json.load(answer)['token']}"
-    except (OSError, KeyError, ValueError):
-        return None
-    return None
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        raise ValueError(f"registry could not verify {image}") from exc
+    raise ValueError(f"registry authentication failed for {image}")

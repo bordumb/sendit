@@ -47,13 +47,17 @@ def inspect_environment(
         "selected": None,
         "verified": None,
         "matching_locks": 0,
+        "candidate_count": None,
     }
 
     def miss(reason: str) -> dict[str, Any]:
         info["reason"] = reason
         if env.lock and target.backend == "runpod" and not env.baked_image:
-            info["recommendation"] = "Use sendit image bake --target TARGET --registry REPO" + (
-                " or attach a [cache] volume" if not volume else ""
+            info["recommendation"] = (
+                "Include the first fill and warmup when comparing this volume with --no-cache"
+                if volume
+                else "Measure fresh setup first. For repeated locks compare "
+                "sendit image bake --target TARGET --registry REPO including build and pulls"
             )
         return info
 
@@ -63,6 +67,11 @@ def inspect_environment(
     digest = file_sha256(lock)
     info["lock_sha256"] = digest
     info["matching_locks"] = _shared_locks(root, digest)
+    if base and images.exact_image(base):
+        # A pinned cold start can be compared even without a local image record.
+        info.update(
+            base_digest=base, env_hash=images.bake_key(base, env.python, lock, info["platform"])
+        )
     if env.baked_image:
         return miss(f"explicit baked image {env.baked_image} takes precedence")
     if target.backend != "runpod" or not base:
@@ -71,6 +80,7 @@ def inspect_environment(
         return miss("automatic image selection disabled")
     home = Path(os.environ.get("SENDIT_HOME") or project / ".sendit").expanduser()
     records = images.load_baked_images(home)
+    info["candidate_count"] = 0
     if not records:
         return miss("no locally recorded images")
     candidates = [r for r in records if r.get("lock_sha256") == digest]
@@ -98,6 +108,7 @@ def inspect_environment(
         and r.get("env_hash") == key
         and r.get("tag") == r["baked_image"].split("@")[0] + ":env-" + key
     ]
+    info["candidate_count"] = len(candidates)
     if len(candidates) != 1:
         return miss("ambiguous records" if candidates else "base or build inputs changed")
     item = candidates[0]

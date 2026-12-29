@@ -29,7 +29,9 @@ def _start_agent(folder: Path, name: str) -> CommandLink:
 
 def _stop_agent(folder: Path, link: CommandLink) -> None:
     link.close()
-    res = subprocess.run([agent_binary(), "status", "--dir", str(folder)], capture_output=True, text=True)
+    res = subprocess.run(
+        [agent_binary(), "status", "--dir", str(folder)], capture_output=True, text=True
+    )
     if res.returncode == 0:
         pid = json.loads(res.stdout)["pid"]
         import contextlib
@@ -101,9 +103,14 @@ def test_agent_layer_a_atomic_cache_reuses_venv_prunes_stale_tmp_and_layer_b_sta
             "uv_cache": True,
             "baked_venv": str(stale_baked),
         }
-        link1.call("prepare", {"command": [], "timeout": 60, "python": [sys.executable], "setup": setup})
+        link1.call(
+            "prepare", {"command": [], "timeout": 60, "python": [sys.executable], "setup": setup}
+        )
         ev1 = _wait_prepared(link1)
         assert ev1.data["ok"] is True, ev1.data
+        runtime = ev1.data["runtime"]
+        assert runtime["source"] == "installed" and runtime["lock_sha256"] == lock_sha
+        assert runtime["fallback"] is True
         assert not stale_tmp.exists(), "stale .tmp directory should be pruned lazily"
         assert (venvs_dir / setup_key / ".complete").read_text().strip() == lock_sha
         assert len(install_log.read_text().splitlines()) == 1
@@ -113,9 +120,15 @@ def test_agent_layer_a_atomic_cache_reuses_venv_prunes_stale_tmp_and_layer_b_sta
         link2 = _start_agent(dir2, "n2")
         try:
             send_bytes(link2, archive_sha, archive_bytes)
-            link2.call("prepare", {"command": [], "timeout": 60, "python": [sys.executable], "setup": setup})
+            link2.call(
+                "prepare",
+                {"command": [], "timeout": 60, "python": [sys.executable], "setup": setup},
+            )
             ev2 = _wait_prepared(link2)
             assert ev2.data["ok"] is True, ev2.data
+            runtime = ev2.data["runtime"]
+            assert runtime["source"] == "cached" and runtime["lock_sha256"] == lock_sha
+            assert runtime["fallback"] is True
             assert len(install_log.read_text().splitlines()) == 1
 
             # 3) Matching Layer B baked_venv `.sendit-env.json` skips BOTH install AND Layer A cache!
@@ -129,6 +142,9 @@ def test_agent_layer_a_atomic_cache_reuses_venv_prunes_stale_tmp_and_layer_b_sta
             )
             ev3 = _wait_prepared(link2)
             assert ev3.data["ok"] is True, ev3.data
+            runtime = ev3.data["runtime"]
+            assert runtime["source"] == "baked" and runtime["lock_sha256"] == lock_sha
+            assert runtime["fallback"] is False
             assert len(install_log.read_text().splitlines()) == 1
         finally:
             _stop_agent(dir2, link2)
@@ -155,7 +171,7 @@ entrypoint = "pkg.run:run"
 [environment]
 python = "3.12"
 lock = "requirements.lock"
-image = "runpod/pytorch@sha256:{'a' * 64}"
+image = "runpod/pytorch@sha256:{"a" * 64}"
 
 [code]
 root = "src"

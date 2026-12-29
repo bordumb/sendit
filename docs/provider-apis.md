@@ -6,6 +6,7 @@ Checked against official docs and source on 2026-12-27. Nothing here was run aga
 
 - REST v1 [is no longer available](https://docs.runpod.io/api-reference-v2/overview.md). Use v2 at `https://api.runpod.io/v2` with `Authorization: Bearer KEY`. Schema: [openapi.json](https://api.runpod.io/v2/openapi.json)
 - Create: `POST /v2/pods` returns 201. An `Idempotency-Key` header makes a repeat within 24 hours return the same pod
+- For a network cache, send `"mounts": {"network": [{"volumeId": "vol_xyz", "path": "/sendit-cache"}]}`. The [v2 schema](https://api.runpod.io/v2/openapi.json) requires both fields and the pod must run in the volume's data center. Sendit uses `cache.data_center` for `dataCenterIds` when `options.data_centers` is empty
 - Unknown body fields give 422. 400 means a rule violation or no capacity, with no code to tell them apart
 - [v2 has no spot pods](https://docs.runpod.io/api-reference-v2/migrate-from-v1.md) and one GPU type per pod
 - `stopAt` [stops the pod, usually within 90 seconds](https://docs.runpod.io/pods/pod-lifecycle.md). It does not delete it, and volumes keep billing. It can be moved later with `PATCH`

@@ -205,13 +205,9 @@ class RunpodProvider:
             "restarts": {"policy": "NEVER", "terminateOnExit": True},
         }
         if target.cache is not None and target.cache.volume_id:
-            body["mounts"] = [
-                {
-                    "type": "NETWORK_VOLUME",
-                    "volumeId": target.cache.volume_id,
-                    "mountPath": target.cache.mount_path,
-                }
-            ]
+            body["mounts"] = {
+                "network": [{"volumeId": target.cache.volume_id, "path": target.cache.mount_path}]
+            }
         data_centers = list(options.data_centers)
         if not data_centers and target.cache is not None and target.cache.data_center:
             data_centers = [target.cache.data_center]
