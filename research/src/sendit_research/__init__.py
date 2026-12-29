@@ -16,6 +16,7 @@ from .coverage import ScheduleCoverage, schedule_coverage
 from .framing import Layout, decode, encode
 from .plot import plot_effects
 from .prefix import Groups, Limits, group, ordered
+from .prefix_replay import PrefixReplay, replay_prefixes
 from .replay import FrozenModelChanged, ReplayResult, replay
 from .scoring import Score, score_observation
 
@@ -28,6 +29,7 @@ __all__ = [
     "Limits",
     "MatchedEffects",
     "Pair",
+    "PrefixReplay",
     "ReplayResult",
     "ScheduleCoverage",
     "Score",
@@ -43,6 +45,7 @@ __all__ = [
     "ordered",
     "plot_effects",
     "replay",
+    "replay_prefixes",
     "schedule_coverage",
     "score_observation",
 ]

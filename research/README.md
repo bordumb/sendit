@@ -91,6 +91,57 @@ assert common == ("B",)
 
 The legacy paths `scripts/parallel_assembly.py`, `examples/throughput/replay.py` and `examples/throughput/framing.py` are relative links to the standalone modules. Old checkout imports require symlink support. Copy file contents when vendoring a single module. Prefer the package for new studies and pin the exact source. Existing vendored copies retain their own version.
 
+## Replay deterministic prefixes
+
+Use `replay_prefixes` for equal-length rows with one write and an optional pure
+read after each write. Row and step indices start at zero. The default path runs
+one full row at a time and ignores write keys. With `reuse=True`, each step
+evaluates unique transitions under their exact parent, then unique queries under
+their resulting state. Every requested output returns in row and step order.
+
+```python
+from sendit_research import replay_prefixes
+
+model = b"fixed"
+feedback = (b"AB", b"AC", b"AB")
+books = (b"left", b"right", b"left")
+options = dict(
+    contexts=[(model, b"draw-1", b"zero-reset")] * 3,
+    steps=2,
+    reset=lambda i: b"",
+    write_key=lambda i, t: (b"x", feedback[i][t:t+1]),
+    write=lambda state, i, t: state + b"x" + feedback[i][t:t+1],
+    read_key=lambda i, t: (b"q", books[i]) if t == 1 else None,
+    read=lambda state, i, t: model + state + b"q" + books[i],
+    snapshot=lambda: model,
+)
+reference = replay_prefixes(**options)
+shared = replay_prefixes(**options, reuse=True)
+shared.verify(reference.rows, times=((1,),) * 3, encode=bytes)
+assert (reference.writes, reference.reads) == (6, 3)
+assert (shared.writes, shared.reads) == (3, 2)
+```
+
+Supply a tuple of nonempty byte fields for each identity. Include reset, fit,
+basis, wiring, independent draw and random stream in each context where relevant.
+Include the observation, feedback and every other transition input such as time
+or masks in the write key. Read keys include the query and all influences on
+that read. Return `None` to skip it. Start a fresh call at a reset. Keep any
+internal read-before-write computation inside `write`. Use `group` directly
+for other schedules.
+
+Callbacks must be deterministic. Return fresh state without mutating a parent
+and treat restored aliases as read-only. The helper compares the frozen snapshot
+after every reset, write and read, and at completion. Budget for these copies,
+two adjacent levels of states and all returned observations.
+
+The study must establish that keys are complete. Check the recovered schedules,
+full predictions, ties and decisions against an independent reference before
+adopting reuse. For arrays, check shape and dtype or include them in the exact
+byte encoding used by `verify`. A missing row, changed schedule or different
+output raises an error. Keep all rows for scoring and retain independent draw
+boundaries.
+
 ## Derive smoke coverage from the schedule
 
 Generate the full ordered sequence of immutable execution signatures with the actual smoke seed. Supply an independent set of expected signatures so a missing case fails the check. The helper deduplicates coincident boundaries and stress checks. It never chooses the model inputs, error tolerances or pass criteria.
