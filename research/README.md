@@ -1,0 +1,70 @@
+# Sendit research library
+
+Python primitives for paired experiments, exact replay and descriptive plots. The
+package runs independently and uses the Python standard library.
+
+## Install and run
+
+From the Sendit repository root, with Python 3.12 or later:
+
+```sh
+python -m pip install ./research
+python research/examples/paired_workflow.py /tmp/paired-effects.svg
+```
+
+The example defines its own world with two branches and computes the classmates
+shared across those branches before applying its thresholds. It compares the same
+three worlds under both conditions and shows a gain, a regression and a tie.
+
+## Choose the unit of comparison
+
+Pass an iterable of `(id, value)` pairs to `align_pairs`, `binary_changes`, or
+`matched_effects`. Identifiers are nonempty strings and matching is exact.
+Pairing preserves baseline order and checks that both sides contain the same
+unique IDs. Use `align_pairs` with structured values when you need to inspect or
+score a transition yourself. `binary_changes` expects boolean outcomes.
+`matched_effects` takes numeric scores and computes candidate minus baseline. Give
+an exact mapping of unit IDs to group labels for subgroup means.
+
+Define the unit at the level needed for your experiment. For example, a world
+can contain multiple correlated branches, several time points and a set of
+shared hypotheses. Keep those identifiers in the values, calculate within-world
+statistics using your existing code, then use world IDs when reporting world
+means. Group labels summarize a breakdown. They leave the weights of the units
+in the overall mean unchanged.
+
+## Compose checks
+
+Use `score_observation(scores, floors)` on one observation with exactly one
+finite numeric score for each requirement. Floors are inclusive. The order of
+the floor mapping determines the first failure. Supply the actual measurements
+and thresholds yourself, including any intersections across branches, retention
+requirements or custom failure rules.
+
+Use `replay(predict, inputs, expected, snapshot=..., equal=...)` to compare all
+ordered predictions, with zero-based indices for mismatches. Each input needs
+one expected output. The snapshot is a callback returning immutable bytes of
+the frozen model, such as a stable serialization of learned parameters. It is
+checked after each comparison and at the end of the stream. Keep mutable
+per-stream state outside the snapshot. A custom comparator can compare arrays
+or apply the tolerance defined by your experiment.
+
+`plot_effects(effects.units)` returns a standalone SVG with a shared zero line
+and signed effect values. Write it to a file using UTF-8.
+
+## Bundle for remote execution
+
+When a worker must import the library, copy `research/src/sendit_research` into
+your experiment's code root. Include the MIT license from this directory with
+the vendored source, for example as `src/sendit_research/LICENSE`. If your code
+root is `src`, list both packages in the study's manifest:
+
+```toml
+[code]
+root = "src"
+include = ["your_experiment", "sendit_research"]
+```
+
+Sendit bundles those files with the job. The library has no dependencies to add
+to the worker's lockfile. Update the vendored copy deliberately so the study's
+code hashes track the exact version it used.

@@ -1,0 +1,13 @@
+[project]
+name = "sendit-research"
+version = "0.1.0"
+description = "Local primitives for paired research, scoring, and replay"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.13"]
+build-backend = "uv_build"

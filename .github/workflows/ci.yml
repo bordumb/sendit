@@ -120,10 +120,10 @@ jobs:
           uv pip install --group ci -e .
 
       - name: Lint (ruff)
-        run: .venv/bin/ruff check src tests
+        run: .venv/bin/ruff check src tests research
 
       - name: Type-check (ty)
-        run: .venv/bin/ty check src
+        run: .venv/bin/ty check src research/src
 
       - name: Test (pytest)
         run: .venv/bin/pytest -n 4

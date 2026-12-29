@@ -80,7 +80,7 @@ forbidden = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["tests", "tests/drills", "."]
+pythonpath = ["tests", "tests/drills", ".", "research/src"]
 addopts = "--import-mode=importlib"
 
 [tool.ruff]

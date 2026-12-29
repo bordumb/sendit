@@ -1,0 +1,29 @@
+# 0008 · Reusable research library
+
+This is a separate deliverable from [0007](0007_optimizations.md). Its users are experiment authors working on local exported predictions or inside their own research packages. Installation and execution must work independently of the coordinator.
+
+## Scope
+
+Ship a separately importable, dependency-light library alongside Sendit. Include strict paired comparisons by stable IDs, wins and regressions, conjunctive scoring with floors and first failures, frozen-model replay with mismatch and mutation detection, matched intervention effects and plotting. Include an executable example and tests with missing pairs, ties, changed state and reversals. Do not import this library in the scheduler or encode a memory policy, benchmark threshold or statistical claim in orchestration.
+
+## Contract and acceptance
+
+- Align pairs by unique nonempty identifiers. Reject missing, extra or duplicate observations. Preserve baseline ordering. Return gained, lost, unchanged and net counts on binary outcomes.
+- Score all declared requirements for the same observation with inclusive floors. Reject invalid scores and inconsistent requirement sets. Record individual failures and the first failed requirement in declared order.
+- Let a caller supply the frozen predictor, expected outputs, input sequence and model snapshot. Compare every prediction in order, reject length mismatches and detect changes to the frozen model. Keep per-stream state distinct from frozen parameters.
+- For interventions, report matched differences per unit and their average, including subgroup summaries. Preserve sign and group membership. Avoid treating correlated branches as independent replicates.
+- Render a portable labelled plot with a zero reference, readable signed values and escaped text. Demonstrate the complete workflow with synthetic data, including a regression. Document how to bundle the same library for remote execution. Run the example and tests without any numerical or plotting dependency.
+
+## Implementation
+
+The `sendit-research` package builds and installs separately. See the [usage and
+bundling guide](../../research/README.md) and the [synthetic example](../../research/examples/paired_workflow.py).
+Pair alignment and replay accept caller-defined values so experiment code can retain
+its own history representation, thresholds, and aggregation.
+
+The archived 00064 smoke run `r292-718758` exercised the API around the
+study's existing CPU replay and scoring code. Across 48 batches the replay
+matched 20,127,744 labels and 6,912 gates. The paired prefix and whole-world
+counts and joint pass composition agreed with 288 world rows and 72 summary
+rows. This check used the study's own numerical dependencies. The synthetic
+example and package run with the standard library.
