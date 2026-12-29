@@ -50,14 +50,15 @@ def results(b, run):
     return found
 
 
-def test_six_gpus_compile_once(gpus):
+def test_six_gpus_compile_once(gpus, gpu_host_cpus):
     b = gpus()
     run = b.finish(b.submit())
     assert run.outcome == "done", b.describe()
     compiled = [r["compiled_here"] for r in results(b, run).values()]
     assert sorted(compiled) == [False] * 5 + [True]
     waits = [s.result["usage"]["compile_wait"] for s in run.jobs.values() if s.job.stage == "train"]
-    assert sum(wait > 0.5 for wait in waits) == 5
+    # Only the first wave waits for compilation. Later jobs start warm.
+    assert sum(wait > 0.5 for wait in waits) == gpu_host_cpus - 1
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["shared-folder", "over-the-link"])

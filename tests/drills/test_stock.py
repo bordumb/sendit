@@ -53,7 +53,7 @@ def shop(bench, project):
     return build
 
 
-def test_the_next_shape_is_used_when_the_first_is_sold_out(shop):
+def test_the_next_shape_is_used_when_the_first_is_sold_out(shop, gpu_host_cpus):
     b, provider = shop({6: 1})
     run = b.finish(b.submit(target=TARGET))
     assert run.outcome == "done"
@@ -62,7 +62,7 @@ def test_the_next_shape_is_used_when_the_first_is_sold_out(shop):
     assert [n.gpus for n in real] == [6]
     starts = list(b.ledger.entries(run=run.id, types=[EntryType.ATTEMPT_STARTED]))
     gpus = {tuple(p["gpus"]) for e in starts for p in e.data["places"] if p["gpus"]}
-    assert gpus == {(0,), (1,), (2,), (3,), (4,), (5,)}
+    assert gpus == {(index,) for index in range(gpu_host_cpus)}
 
 
 def test_work_starts_with_part_of_the_gpus_and_a_mix_of_sizes(shop):
