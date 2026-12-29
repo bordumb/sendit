@@ -6,9 +6,27 @@ For AI agents, and for people who want every step. Experiments live in `experime
 
 1. Create experiments with `sendit new`. Never build the folders by hand
 2. Run `sendit` from inside the experiment's folder. Elsewhere it starts a separate history
-3. Ask a person before you spend money, freeze or amend a plan, or unseal data
+3. Obtain human approval before spending, freezing or amending a plan, or unsealing data. Honor existing authorization within its scope
 4. Never edit or delete `experiments/.sendit/`. It holds every result
 5. Never delete anything else in `experiments/` without asking. Git has no copy
+6. Always run local `sendit run --practice`, then cloud `sendit smoke`, then `sendit run` in order — even for small pilots — and apply `smoke`'s measured `vram_gb` and `max_jobs_per_gpu` before `sendit run`
+
+## Research reviews
+
+For the learning-rule trilemma programme, use the independent review process in the research checkout’s `docs/research-reviews.md` at research decision points. The four project roles live in `.codex/agents/`. Keep initial verdicts separate, check material findings against evidence, and report disagreements before acting. Reviewers have no authority to launch jobs, change a plan or authorize spending.
+
+## Standing research procedures
+
+- Before practice, agree on the question, thresholds, seeds, array axes, precision, units, state budget and reference implementation. Divide independent work on the learner, fixtures, verifier and scorer when possible. Keep the oracle independent of the optimized path.
+- During a run, prepare conditional next steps without seeing outcomes. Keep active inputs unchanged. Choose the next study after release, replay and scoring. Keep initial reviewer opinions separate and let the critic challenge the decision last.
+- Run independent checks concurrently within CPU and RAM limits. Bind source, lock, configuration, practice run, exports and validation outputs to one review packet. Recheck hashes before launch. Rerun affected checks after edits. Preserve failed attempts.
+- Preserve every main observation, seed, precision, threshold and tolerance. Check optimizations against the full reference on identical inputs, including ties and failures. Reuse frozen deterministic prefixes only for identical starting state, observed bytes, feedback, wiring and randomness. Restore all outputs in order. Never pool evidence across independent draws.
+- Before reusing a GPU environment, verify the base digest, platform, Python version and lock. Keep ordinary installation available. Compare cold provisioning, setup, imports and warmup across expected leases, including cache fills, misses and maintenance. Image publication requires separate authorization.
+- Use Sendit's automatic artifact transport where available. Keep scientific layout, lossless encoding and reconstruction checks in the experiment. Preserve complete predictions. Budget for uncompressed bytes and cold transfer. Stage only immutable finished outputs. Require original byte length and digest before accepting a download.
+- Require smoke release, CPU verification, measured sizing and repricing within the authorized cap before main. After interruption, check released artifacts and recovery eligibility before renting again. Verify and report final release and spend.
+- Track elapsed time since the previous verified result, first practice to launch, failures and repairs, setup, training, transfer, replay, teardown and review. Avoid double-counting overlaps. Give improvement targets in seconds and percentages. Separate measured changes from projections and note differences in workload.
+
+Keep generic automation in Sendit, including practice, launch checks, transport, recovery and timing. After two studies demonstrate the same research interface, share it through the optional `sendit-research` library (0008). Preserve existing study imports and reference paths. Keep hypotheses, datasets, state identities, memory rules, layouts and scientific decisions in the study. Preserve individual CLI commands for granular control.
 
 ## 1. Create it
 
@@ -59,7 +77,7 @@ Experiments sit side by side in one numbered list, without subfolders by topic. 
 1. Write the question in `README.md`
 2. Put the code in `src/<package>/`. The function named by `entrypoint` runs once per job
 3. Set `[params]`, `[matrix] seeds` and `[[stages]]` in `study.toml`
-4. Give `[practice]` tiny settings, so a local CPU pass takes seconds. Optionally add `[smoke]` to keep real model dimensions (with fewer steps) for accurate GPU memory/speed readings during `sendit smoke`
+4. Give `[practice]` tiny settings, so a local CPU pass takes seconds. For any GPU experiment, add `[smoke]` at full model dimensions and peak tensor shapes (longest curriculum sequence length, full batch size, fewer steps) so `sendit smoke` measures true peak VRAM and throughput rather than falling back to `[practice]`
 
 The function takes one dictionary and returns a small one with finite numbers:
 
@@ -116,11 +134,20 @@ From the experiment's folder, in this order. Stop at the first failure and read 
 To rent machines, edit `experiments/targets/runpod.toml`, then:
 
 1. `uv run sendit doctor --target runpod` checks the connection
-2. `uv run sendit plan --target runpod` shows the highest possible cost. **Show it to a person and wait for a yes**
-3. `uv run sendit smoke --target runpod --max-usd 1` tries one real machine (using `[smoke]` if set, otherwise `[practice]`)
+2. `uv run sendit plan --target runpod` shows the highest possible cost. **Show the ceiling. If no existing approval covers it, wait for approval**
+3. `uv run sendit smoke --target runpod --max-usd 1` tries one real machine at `[smoke]`'s peak memory shape; update `vram_gb` and `max_jobs_per_gpu` in `study.toml` from its reading before launching `run`
 4. `uv run sendit run --target runpod --max-usd 20` runs it, up to the agreed limit
 
 Cloud machines also need the Linux helper: `scripts/build_agents.sh`. Add `--json` to any command for output that programs can read.
+
+### Faster runs
+
+Use the [throughput guide](docs/throughput.md) for optional optimizations.
+
+- Identify the reference implementation and preserve all main work, seeds, labels, scoring and existing tolerances. Verify exact identities, decisions and lossless reconstruction.
+- State what a reduced smoke covers, what remains full size and how peak resources and time scale. Exercise all gates offline. Use the reduced smoke report for unattended advancement on reduced evidence.
+- Bound workers and temporary storage. Document safe sharing, identity keys and resets. Never deduplicate evidence or skip an independent check.
+- Time each change on paired inputs and the entire verified workflow. Report missed targets, regressions, failed attempts and unmeasured intervals. Keep a working reference path.
 
 ## 5. Make a claim
 
@@ -150,3 +177,5 @@ Never tune one method more than another, and never remove failed runs. The repor
 - Report failed and inconclusive results as they are. "Not shown" does not mean "no difference"
 
 More detail: [running experiments](docs/specs/0001_initial_spec.md) and [experiments you can trust](docs/specs/0002_scientific_rigor.md).
+
+For a single-stage research cycle, see [parallel preparation and practice verification](docs/practice-packet.md). Keep the human and scientific review gates above.
