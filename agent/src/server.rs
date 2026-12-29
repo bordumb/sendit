@@ -1,10 +1,11 @@
-//! Answering coordinators over a Unix socket, one JSON message per line.
+//! Answering coordinators over a Unix socket, JSON lines with optional length-delimited GET bodies.
 
 use crate::agent::{Agent, socket_path};
 use crate::jobs::Stop;
 use crate::wire::Request;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use flate2::{Compression, write::ZlibEncoder};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -60,6 +61,23 @@ fn converse(agent: &Arc<Agent>, stream: UnixStream) -> io::Result<()> {
             Ok(json!({ "pid": std::process::id() }))
         } else if !epoch.is_some_and(|mine| agent.in_charge(mine)) {
             Err("stale_epoch: say hello with the current epoch first".to_owned())
+        } else if request.op == "get" {
+            match get(agent, &request.args) {
+                Ok((mut value, bytes)) => {
+                    if request.args["binary"] == true && value["ranges"] == 1 && !bytes.is_empty() {
+                        value["binary_bytes"] = json!(bytes.len());
+                        let header = json!({ "reply": id, "ok": true, "value": value });
+                        // A heartbeat or job event must never split a header from its body.
+                        let mut stream = output.lock().unwrap();
+                        writeln!(stream, "{header}")?;
+                        stream.write_all(&bytes)?;
+                        continue;
+                    }
+                    value["data"] = Value::String(STANDARD.encode(bytes));
+                    Ok(value)
+                }
+                Err(error) => Err(error.to_string()),
+            }
         } else {
             handle(agent, &request.op, request.args)
         };
@@ -142,7 +160,6 @@ fn handle(agent: &Arc<Agent>, op: &str, args: Value) -> Result<Value, String> {
             return Ok(json!(absent));
         }
         "put" => return put(agent, &args).map_err(|error| error.to_string()),
-        "get" => return get(agent, &args).map_err(|error| error.to_string()),
         "shutdown" => {
             agent.kill_everything();
             agent.leave();
@@ -174,13 +191,85 @@ fn put(agent: &Agent, args: &Value) -> io::Result<Value> {
 }
 
 /// Send one piece of a file to a coordinator that has no upload links.
-fn get(agent: &Agent, args: &Value) -> io::Result<Value> {
-    let mut file = agent.blobs.open(&text(args, "sha256"))?;
+fn get(agent: &Agent, args: &Value) -> io::Result<(Value, Vec<u8>)> {
+    let sha = text(args, "sha256");
+    let mut file = agent.blobs.open(&sha)?;
     let size = file.metadata()?.len();
-    let offset = args["offset"].as_u64().unwrap_or(0);
+    let offset = args["offset"].as_u64().ok_or_else(|| io::Error::other("invalid offset"))?;
+    let remaining = size.checked_sub(offset).ok_or_else(|| io::Error::other("offset past EOF"))?;
+    let length = remaining.min(PIECE);
+    let ranges = args["ranges"].as_u64() == Some(1);
+    if ranges
+        && offset != 0
+        && (args["size"].as_u64() != Some(size)
+            || args["length"].as_u64() != Some(length)
+            || !offset.is_multiple_of(PIECE)
+            || length == 0)
+    {
+        return Err(io::Error::other("invalid blob range"));
+    }
     file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.take(PIECE).read_to_end(&mut bytes)?;
-    let last = offset + bytes.len() as u64 >= size;
-    Ok(json!({ "data": STANDARD.encode(&bytes), "last": last }))
+    let mut bytes = vec![0; length as usize];
+    file.read_exact(&mut bytes)?;
+    let last = length == remaining;
+    let mut reply = if ranges {
+        json!({
+            "ranges": 1, "sha256": sha, "size": size, "chunk_size": PIECE,
+            "offset": offset, "length": length, "last": last,
+        })
+    } else {
+        json!({ "last": last })
+    };
+    if ranges
+        && args["accept_encoding"] == "zlib"
+        && let Some(packed) = compress_range(&bytes)?
+    {
+        reply["encoding"] = json!("zlib");
+        bytes = packed;
+    }
+    Ok((reply, bytes))
+}
+
+// Probe a small prefix so already-packed files don't pay for full compression.
+fn compress_range(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    const PROBE: usize = 16 * 1024;
+    if bytes.len() < 4096 {
+        return Ok(None);
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    if bytes.len() > PROBE * 2 {
+        encoder.write_all(&bytes[..PROBE])?;
+        encoder.flush()?;
+        if encoder.get_ref().len() * 100 > PROBE * 97 {
+            return Ok(None);
+        }
+        encoder.write_all(&bytes[PROBE..])?;
+    } else {
+        encoder.write_all(bytes)?;
+    }
+    let packed = encoder.finish()?;
+    Ok((packed.len() * 100 <= bytes.len() * 97).then_some(packed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::read::ZlibDecoder;
+    use rand_core::{OsRng, RngCore};
+
+    #[test]
+    fn compresses_useful_ranges_only() {
+        assert!(compress_range(&[0; 4095]).unwrap().is_none());
+        let mut data = vec![0; PIECE as usize];
+        for size in [4096, 32768, data.len()] {
+            let packed = compress_range(&data[..size]).unwrap().unwrap();
+            let mut recovered = Vec::new();
+            ZlibDecoder::new(packed.as_slice()).read_to_end(&mut recovered).unwrap();
+            assert_eq!(recovered, data[..size]);
+        }
+        OsRng.fill_bytes(&mut data);
+        assert!(compress_range(&data).unwrap().is_none());
+        data[..16384].fill(0);
+        assert!(compress_range(&data).unwrap().is_none());
+    }
 }

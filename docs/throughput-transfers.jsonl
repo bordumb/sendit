@@ -1,0 +1,45 @@
+{"pair": 1, "mode": "put", "window": 1, "delay_ms": 0, "seconds": 5.9825, "cpu_seconds": 1.3159, "peak_rss_mib": 68.19, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 1, "mode": "shared", "window": 1, "delay_ms": 0, "seconds": 0.2349, "cpu_seconds": 0.2089, "peak_rss_mib": 42.09, "bytes": 249561088, "encoded_bytes": 249561088, "failure": null}
+{"pair": 1, "mode": "s3", "window": 1, "delay_ms": 0, "seconds": 0.4799, "cpu_seconds": 0.2642, "peak_rss_mib": 50.28, "bytes": 249561088, "encoded_bytes": 249561088, "failure": null}
+{"pair": 1, "mode": "get", "window": 1, "delay_ms": 0, "seconds": 3.5018, "cpu_seconds": 1.6886, "peak_rss_mib": 67.56, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 1, "mode": "get", "window": 2, "delay_ms": 0, "seconds": 3.0741, "cpu_seconds": 1.6928, "peak_rss_mib": 67.03, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 1, "mode": "get", "window": 4, "delay_ms": 0, "seconds": 3.1861, "cpu_seconds": 1.7479, "peak_rss_mib": 67.5, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 1, "mode": "get", "window": 8, "delay_ms": 0, "seconds": 2.1723, "cpu_seconds": 1.6829, "peak_rss_mib": 66.41, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 1, "mode": "get", "window": 1, "delay_ms": 50, "seconds": 17.9336, "cpu_seconds": 1.8501, "peak_rss_mib": 67.64, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 1, "mode": "get", "window": 2, "delay_ms": 50, "seconds": 8.6067, "cpu_seconds": 1.7945, "peak_rss_mib": 62.23, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 1, "mode": "get", "window": 4, "delay_ms": 50, "seconds": 4.2678, "cpu_seconds": 1.5791, "peak_rss_mib": 66.36, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 1, "mode": "get", "window": 8, "delay_ms": 50, "seconds": 2.8722, "cpu_seconds": 1.9955, "peak_rss_mib": 81.34, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 2, "mode": "get", "window": 8, "delay_ms": 50, "seconds": 2.0853, "cpu_seconds": 1.3149, "peak_rss_mib": 76.0, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 2, "mode": "get", "window": 4, "delay_ms": 50, "seconds": 4.7024, "cpu_seconds": 1.9933, "peak_rss_mib": 74.45, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 2, "mode": "get", "window": 2, "delay_ms": 50, "seconds": 9.2611, "cpu_seconds": 2.2464, "peak_rss_mib": 67.31, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 2, "mode": "get", "window": 1, "delay_ms": 50, "seconds": 18.8555, "cpu_seconds": 2.0973, "peak_rss_mib": 62.38, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 2, "mode": "get", "window": 8, "delay_ms": 0, "seconds": 3.2108, "cpu_seconds": 1.9692, "peak_rss_mib": 67.69, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 2, "mode": "get", "window": 4, "delay_ms": 0, "seconds": 4.5981, "cpu_seconds": 1.7343, "peak_rss_mib": 66.67, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 2, "mode": "get", "window": 2, "delay_ms": 0, "seconds": 5.3748, "cpu_seconds": 1.7135, "peak_rss_mib": 68.02, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 2, "mode": "get", "window": 1, "delay_ms": 0, "seconds": 4.764, "cpu_seconds": 1.8055, "peak_rss_mib": 66.7, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 2, "mode": "s3", "window": 1, "delay_ms": 0, "seconds": 0.3642, "cpu_seconds": 0.2318, "peak_rss_mib": 49.48, "bytes": 249561088, "encoded_bytes": 249561088, "failure": null}
+{"pair": 2, "mode": "shared", "window": 1, "delay_ms": 0, "seconds": 0.3028, "cpu_seconds": 0.1967, "peak_rss_mib": 42.09, "bytes": 249561088, "encoded_bytes": 249561088, "failure": null}
+{"pair": 2, "mode": "put", "window": 1, "delay_ms": 0, "seconds": 5.4362, "cpu_seconds": 1.1585, "peak_rss_mib": 67.14, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 3, "mode": "put", "window": 1, "delay_ms": 0, "seconds": 4.7009, "cpu_seconds": 1.0984, "peak_rss_mib": 63.92, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 3, "mode": "shared", "window": 1, "delay_ms": 0, "seconds": 0.1834, "cpu_seconds": 0.1727, "peak_rss_mib": 42.08, "bytes": 249561088, "encoded_bytes": 249561088, "failure": null}
+{"pair": 3, "mode": "s3", "window": 1, "delay_ms": 0, "seconds": 0.209, "cpu_seconds": 0.1921, "peak_rss_mib": 48.16, "bytes": 249561088, "encoded_bytes": 249561088, "failure": null}
+{"pair": 3, "mode": "get", "window": 1, "delay_ms": 0, "seconds": 1.7874, "cpu_seconds": 1.2241, "peak_rss_mib": 59.75, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 3, "mode": "get", "window": 2, "delay_ms": 0, "seconds": 1.2727, "cpu_seconds": 1.2559, "peak_rss_mib": 58.81, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 3, "mode": "get", "window": 4, "delay_ms": 0, "seconds": 1.2037, "cpu_seconds": 1.2387, "peak_rss_mib": 67.44, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 3, "mode": "get", "window": 8, "delay_ms": 0, "seconds": 1.4621, "cpu_seconds": 1.2568, "peak_rss_mib": 77.91, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 3, "mode": "get", "window": 1, "delay_ms": 50, "seconds": 15.0969, "cpu_seconds": 1.2885, "peak_rss_mib": 62.38, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 3, "mode": "get", "window": 2, "delay_ms": 50, "seconds": 7.8187, "cpu_seconds": 1.2729, "peak_rss_mib": 62.11, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 3, "mode": "get", "window": 4, "delay_ms": 50, "seconds": 4.239, "cpu_seconds": 1.2671, "peak_rss_mib": 69.05, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"pair": 3, "mode": "get", "window": 8, "delay_ms": 50, "seconds": 2.079, "cpu_seconds": 1.2415, "peak_rss_mib": 74.95, "bytes": 249561088, "encoded_bytes": 332748752, "failure": null}
+{"base_revision": "86adcce23d8d73801cec05e2dc2921d67d107d63", "agent": {"capabilities": ["phase_v1", "runtime_v1", "ranges_v1", "stage_output"], "protocol": 1, "timing": "sendit-timing-v1", "version": "0.1.0"}, "binary_sha256": "8323dd1680444a9758a2e274958fd2d7a2eb668c5237b49326d4ff03b057771b", "uv_lock": "2722dafc3183fb98087ef8e847b5170e93c18843cbd89b9cb59a2a3c54392280", "cargo_lock": "9a366ab3146d1e5f7d2c9a83794434e4219aba6fbb3f58b1aee1931831248822", "link_sha256": "03131141e0908355fb6b76654da01b05db1498b9eafd5a454f68a2fc8752705d", "platform": "macOS-27.4-arm64-arm-64bit-Mach-O", "cpus": 10, "python": "3.13.5", "seed": 1, "fixture_sha256": "bb8ce07e507ece1a0078c1ccc4ff3ae394a34a21d8d2eb70293f8e2032a9dccb", "chunk_bytes": 1048576, "cost_usd": 0, "cache": "warm source, new connection", "provider": "local", "image": null, "vram": null, "threads": "one coordinator reader, one writer; no compute workers", "resources": "coordinator process only, RSS includes interpreter and imports", "failures": 0}
+{"mode": "put", "window": 1, "delay_ms": 0, "min_median_max": {"seconds": [4.7009, 5.4362, 5.9825], "cpu_seconds": [1.0984, 1.1585, 1.3159], "peak_rss_mib": [63.92, 67.14, 68.19]}}
+{"mode": "shared", "window": 1, "delay_ms": 0, "min_median_max": {"seconds": [0.1834, 0.2349, 0.3028], "cpu_seconds": [0.1727, 0.1967, 0.2089], "peak_rss_mib": [42.08, 42.09, 42.09]}}
+{"mode": "s3", "window": 1, "delay_ms": 0, "min_median_max": {"seconds": [0.209, 0.3642, 0.4799], "cpu_seconds": [0.1921, 0.2318, 0.2642], "peak_rss_mib": [48.16, 49.48, 50.28]}}
+{"mode": "get", "window": 1, "delay_ms": 0, "min_median_max": {"seconds": [1.7874, 3.5018, 4.764], "cpu_seconds": [1.2241, 1.6886, 1.8055], "peak_rss_mib": [59.75, 66.7, 67.56]}}
+{"mode": "get", "window": 2, "delay_ms": 0, "min_median_max": {"seconds": [1.2727, 3.0741, 5.3748], "cpu_seconds": [1.2559, 1.6928, 1.7135], "peak_rss_mib": [58.81, 67.03, 68.02]}}
+{"mode": "get", "window": 4, "delay_ms": 0, "min_median_max": {"seconds": [1.2037, 3.1861, 4.5981], "cpu_seconds": [1.2387, 1.7343, 1.7479], "peak_rss_mib": [66.67, 67.44, 67.5]}}
+{"mode": "get", "window": 8, "delay_ms": 0, "min_median_max": {"seconds": [1.4621, 2.1723, 3.2108], "cpu_seconds": [1.2568, 1.6829, 1.9692], "peak_rss_mib": [66.41, 67.69, 77.91]}}
+{"mode": "get", "window": 1, "delay_ms": 50, "min_median_max": {"seconds": [15.0969, 17.9336, 18.8555], "cpu_seconds": [1.2885, 1.8501, 2.0973], "peak_rss_mib": [62.38, 62.38, 67.64]}}
+{"mode": "get", "window": 2, "delay_ms": 50, "min_median_max": {"seconds": [7.8187, 8.6067, 9.2611], "cpu_seconds": [1.2729, 1.7945, 2.2464], "peak_rss_mib": [62.11, 62.23, 67.31]}}
+{"mode": "get", "window": 4, "delay_ms": 50, "min_median_max": {"seconds": [4.239, 4.2678, 4.7024], "cpu_seconds": [1.2671, 1.5791, 1.9933], "peak_rss_mib": [66.36, 69.05, 74.45]}}
+{"mode": "get", "window": 8, "delay_ms": 50, "min_median_max": {"seconds": [2.079, 2.0853, 2.8722], "cpu_seconds": [1.2415, 1.3149, 1.9955], "peak_rss_mib": [74.95, 76.0, 81.34]}}
