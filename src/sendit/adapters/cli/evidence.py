@@ -13,15 +13,24 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, field_validator, model_validator
 
 from ...application.bundling import file_sha256
+from ...application.timing import sanitize_spans
 from ...domain.primitives import canonical_digest
 from ..client import Client, NotReadyError
 from ..files import write_atomic
 from . import show
+
+
+def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject ambiguous JSON in local evidence before checking its identity."""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate fields")
+    return obj
 
 
 class Checks(BaseModel):
@@ -32,6 +41,8 @@ class Checks(BaseModel):
     timeout: PositiveFloat = 3600
     smoke_usd: PositiveFloat | None = None
     auto_size: bool = False
+    reduced_smoke: bool = False
+    max_output_bytes: int | None = Field(default=None, gt=0, strict=True)
     verify: list[str] | None = None
     smoke_gate: list[str] | None = None
     replay: list[str] | None = None
@@ -47,6 +58,14 @@ class Checks(BaseModel):
         ):
             raise ValueError("hooks require an executable and valid arguments")
         return value
+
+    @model_validator(mode="after")
+    def _requires_evidence(self) -> Self:
+        if self.reduced_smoke and not (self.verify and self.smoke_gate):
+            raise ValueError("reduced_smoke requires verify and smoke_gate")
+        if self.max_output_bytes and not self.reduced_smoke:
+            raise ValueError("max_output_bytes requires reduced_smoke")
+        return self
 
     @classmethod
     def load(cls, path: Path | None) -> Checks:
@@ -64,8 +83,10 @@ class Journal:
             raise ValueError("workflow output escapes the study")
         self.folder.mkdir(parents=True, mode=0o700)
         self.path = self.folder / "receipt.json"
+        self.started = time.monotonic()
         self.data: dict[str, Any] = {
             "receipt": str(self.path),
+            "timing_version": 1,
             "runs": {},
             "phases": [],
             "decision": "unassessed",
@@ -91,12 +112,15 @@ class Journal:
             yield item
         except BaseException as exc:
             item.update(status="failed", error=type(exc).__name__)
+            if name in {"recover", "resource_request", "replan"} and isinstance(exc, NotReadyError):
+                item["reason"] = str(exc)
             raise
         else:
             if item["status"] == "running":
                 item["status"] = "passed"
         finally:
             item["seconds"] = time.monotonic() - start
+            self.data["wall_seconds"] = time.monotonic() - self.started
             self.save()
 
 
@@ -120,7 +144,9 @@ def _validate(folder: Path, expected: dict[str, str]) -> None:
         raise ValueError("export contents differ from recorded hashes")
 
 
-def export(client: Client, journal: Journal, run: str) -> tuple[Path, dict[str, str]]:
+def export(
+    client: Client, journal: Journal, run: str, *, jobs: set[str] | None = None
+) -> tuple[Path, dict[str, str]]:
     """Download exactly one run and verify all file identities, even for a single job."""
     with journal.phase("export", run=run) as event:
         response = client.call("files", run=run, job=None)
@@ -129,7 +155,10 @@ def export(client: Client, journal: Journal, run: str) -> tuple[Path, dict[str, 
         directory = journal.folder / _safe(run)
         directory.mkdir()
         items = response["files"]
-        several = len({item["job"] for item in items}) > 1
+        exported = {item["job"] for item in items}
+        if jobs is not None and jobs != exported:
+            raise NotReadyError(["smoke export does not cover exactly the planned jobs"])
+        several = len(exported) > 1
         hashes: dict[str, str] = {}
         event["artifacts"] = hashes
         if not items:
@@ -156,6 +185,18 @@ def export(client: Client, journal: Journal, run: str) -> tuple[Path, dict[str, 
         return directory, hashes
 
 
+def hook_identity(command: list[str], version: str) -> dict[str, Any]:
+    """Fingerprint the executable, arguments and explicit input files of a trusted hook."""
+    binary = shutil.which(command[0])
+    inputs = [Path(binary)] if binary else []
+    inputs.extend(Path(x) for x in command[1:] if Path(x).is_file())
+    return {
+        "argv": command,
+        "version": version,
+        "files": [file_sha256(p) for p in inputs],
+    }
+
+
 def check(
     name: str, checks: Checks, journal: Journal, run: str, directory: Path, hashes: dict[str, str]
 ) -> bool:
@@ -167,14 +208,7 @@ def check(
             return False
         values = {"{run}": run, "{artifacts}": str(directory), "{work}": str(journal.folder)}
         argv = [values.get(arg, arg) for arg in command]
-        binary = shutil.which(argv[0])
-        inputs = [Path(binary)] if binary else []
-        inputs.extend(Path(x) for x in command[1:] if Path(x).is_file())
-        identity = {
-            "argv": command,
-            "version": checks.version,
-            "files": [file_sha256(p) for p in inputs],
-        }
+        identity = hook_identity(command, checks.version)
         log = journal.folder / f"{name}.log"
         event.update(
             verifier=canonical_digest(identity),
@@ -183,6 +217,8 @@ def check(
         )
         journal.save()
         _validate(directory, hashes)
+        timers = journal.folder / f".{name}-{uuid.uuid4().hex}.jsonl"
+        origin = time.monotonic()
         with log.open("xb") as stream:
             try:
                 with subprocess.Popen(
@@ -191,7 +227,12 @@ def check(
                     stdout=stream,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
-                    env={**os.environ, "SENDIT_RUN_ID": run},
+                    env={
+                        **os.environ,
+                        "SENDIT_RUN_ID": run,
+                        "SENDIT_PHASE_FILE": str(timers),
+                        "SENDIT_PHASE_ZERO": str(origin),
+                    },
                 ) as result:
                     try:
                         result.wait(timeout=checks.timeout)
@@ -204,6 +245,20 @@ def check(
             except subprocess.TimeoutExpired as exc:
                 raise NotReadyError([f"{name} timed out, see {log}"]) from exc
             finally:
+                if timers.exists():
+                    try:
+                        if (
+                            timers.is_symlink()
+                            or not timers.is_file()
+                            or timers.stat().st_size > 512 * 1024
+                        ):
+                            raise ValueError("invalid timing file")
+                        rows = [json.loads(line) for line in timers.read_bytes().splitlines()]
+                        event["intervals"], event["timing_incomplete"] = sanitize_spans(
+                            rows, time.monotonic() - origin
+                        )
+                    except (OSError, ValueError, RecursionError):
+                        event["timing_incomplete"] = True
                 _validate(directory, hashes)
         event["exit_code"] = result.returncode
         if result.returncode:

@@ -553,6 +553,8 @@ def pipeline_command(
     config: Annotated[Path | None, typer.Option(help="Trusted local TOML checks")] = None,
     approve_smoke: Annotated[bool, typer.Option("--approve-smoke", help="Advance after all configured checks pass")] = False,
     verify_run: Annotated[str | None, typer.Option(help="Only verify an existing run ID")] = None,
+    resume_smoke: Annotated[Path | None, typer.Option(help="Recheck a released smoke from an interrupted pipeline receipt")] = None,
+    allow_verifier_change: Annotated[bool, typer.Option("--allow-verifier-change", help="Accept a changed local verify command or script on recovery")] = False,
     no_cache: Annotated[bool, typer.Option("--no-cache")] = False,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Accept spending within the cap")] = False,
     json_: Json = False,
@@ -561,6 +563,8 @@ def pipeline_command(
     from .evidence import Checks, Journal
     from .pipeline import pipeline
 
+    if resume_smoke is not None and config is None:
+        raise ValueError("--resume-smoke requires an explicit trusted --config")
     checks = Checks.load(config)
     study = Study.load("study.toml")
     journal = Journal(study.root)
@@ -573,6 +577,7 @@ def pipeline_command(
             pipeline(
                 client, study, target, checks, journal, limit=max_usd, approve_smoke=approve_smoke,
                 verify_run=verify_run, no_cache=no_cache, consent=consent,
+                resume_smoke=resume_smoke, allow_verifier_change=allow_verifier_change,
             )
     except BaseException:
         show.warn(f"Workflow stopped. Inspect {journal.path}")
@@ -581,6 +586,23 @@ def pipeline_command(
         show.data(journal.data)
     else:
         show.say(f"Research decision — {journal.data['decision']}")
+
+
+@app.command("handoff")
+def handoff_command(
+    receipt: Annotated[Path, typer.Argument(help="Current study pipeline receipt")],
+    config: Annotated[Path, typer.Option("--config", help="Trusted local task configuration")],
+    wait_seconds: Annotated[int, typer.Option(min=0, max=86400, help="Prepare while waiting for verified main results")] = 0,
+    json_: Json = False,
+) -> None:
+    """Prepare local follow-ups, then run independent analyses and reviews."""
+    from .handoff import handoff
+
+    packet = handoff(Study.load("study.toml").root, receipt, config, wait_seconds)
+    if json_:
+        show.data(packet)
+    else:
+        show.say(f"Review packet ready: {packet['folder']}")
 
 
 @app.command("profile")
@@ -1090,6 +1112,69 @@ def image_bake(
     if dry_run and result.get("dockerfile"):
         show.say()
         show.say(result["dockerfile"].rstrip())
+
+
+@image_app.command("prepare")
+def image_prepare(
+    registry: Annotated[str, typer.Option(help="Trusted repository, without a tag or digest")],
+    studies: Annotated[
+        list[Path] | None, typer.Argument(help="Study files in one workspace")
+    ] = None,
+    target: Annotated[
+        str, typer.Option("--target", "-t", help="Runpod target file or name")
+    ] = "runpod",
+    check: Annotated[
+        bool, typer.Option(help="Exit 1 unless every image is registered and verified")
+    ] = False,
+    register: Annotated[
+        str | None, typer.Option(help="Record a trusted REPO@sha256:... after checking its tag")
+    ] = None,
+    publish: Annotated[
+        str | None, typer.Option(help="Build and push one missing environment by reviewed hash")
+    ] = None,
+    json_: Json = False,
+) -> None:
+    """Check shared Runpod environments. Read-only unless you pass --register or --publish."""
+    from ..environment_reuse import prepare
+
+    if check and (register is not None or publish is not None):
+        raise ConfigError("--check is read-only")
+    groups = prepare(studies or [], target, registry, register=register, publish=publish)
+    if json_:
+        show.data(groups)
+    else:
+        for group in groups:
+            show.labelled(
+                [
+                    ("Status", group["status"]),
+                    ("Studies", ", ".join(group["studies"])),
+                    ("Environment", group["env_hash"]),
+                    ("Base", group["base_image"]),
+                    ("Python", group["python"]),
+                    ("Lock SHA-256", group["lock_sha256"]),
+                    ("Registry tag", group["tag"]),
+                    ("Registry digest", group["baked_image"] or "unavailable"),
+                ]
+            )
+            if group["status"] == "missing":
+                for note in group["warnings"]:
+                    show.warn(note)
+                show.say(group["dockerfile"].rstrip())
+                show.say(f"After reviewing the lock and build, add --publish {group['env_hash']}")
+            elif group["status"] == "unverified":
+                show.warn(
+                    "Registry lookup failed. Check connectivity and public read access, then retry."
+                )
+            elif group["status"] == "unregistered":
+                show.say(
+                    "Verify the publisher's digest independently before using --register REPO@sha256:..."
+                )
+            elif group["status"] == "conflict":
+                show.warn(
+                    "Registry and catalog disagree. Check the recorded digest with sendit image list."
+                )
+    if check and any(group["status"] != "ready" for group in groups):
+        raise typer.Exit(1)
 
 
 @image_app.command("list")

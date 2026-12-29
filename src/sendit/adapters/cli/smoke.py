@@ -234,10 +234,19 @@ def advice(
                 f"Startup: boot {boot_s:.0f}s · install {prep_s:.0f}s "
                 f"({total_s:.0f}s before first job{cost_note})"
             )
-            if prep_s >= 30.0 and rate > 0:
+            workers = [n.get("runtime") or {} for n in measured_startup]
+            misses = sum(bool(w.get("volume_miss")) for w in workers)
+            hits = sum(w.get("source") == "cached" for w in workers)
+            if hits or misses:
                 lines.append(
-                    f"Tip: install took {prep_s:.0f}s on every pod — run 'sendit image bake' "
-                    "or attach a [cache] volume to save ~1m/pod"
+                    f"Environment reuse · cached {hits} · volume misses {misses}. "
+                    "Compare cold setup, imports and warmup across both leases."
+                )
+            elif prep_s >= 30.0 and rate > 0:
+                lines.append(
+                    f"Preparation reached {prep_s:.0f}s. For repeated locks, compare "
+                    "'sendit image bake' or a cache volume against fresh installations. "
+                    "Include image pulls, imports and warmup."
                 )
     if any(found["peak_gpu_gb"] > 0 for found in stages.values()):
         lines.append("Practice/smoke settings may use less memory than real ones. Leave some room")

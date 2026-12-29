@@ -35,6 +35,13 @@ _README = """\
 
 **What I learned:**
 
+## When speeding up a run
+
+- Define the reference, expected identities, full workload and numerical tolerances first.
+- Document smoke coverage and conservative resource bounds before shrinking the smoke.
+- Keep all main observations. Compare exact decisions, measured time and cost after release.
+- Check failures and reversibility. Record any unverified assumption in the conclusion.
+
 ## Steps
 
 ```bash

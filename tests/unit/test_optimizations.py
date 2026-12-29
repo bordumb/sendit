@@ -88,12 +88,20 @@ def test_automatic_reuse_is_exact_and_optional(project, monkeypatch, tmp_path):
     monkeypatch.setattr(images, "find_digest", lookup)
     info = inspect()
     assert info["matching_locks"] == 1 and info["base_image"] == RUNPOD
+    assert info["candidate_count"] == 0
+    cold_env = doc.environment.model_copy(update={"image": BASE})
+    cold = inspect_environment(
+        project.root, tmp_path, doc.model_copy(update={"environment": cold_env}), GPU
+    )
+    assert cold["base_digest"] == BASE and cold["env_hash"]
     lookup.assert_not_called()
     baked = doc.model_copy(
         update={"environment": doc.environment.model_copy(update={"image": RUNPOD})}
     )
     images.bake_image(project.root, baked, "registry.example/test", home_root=home)
-    assert inspect()["selected"] == BAKED
+    hit = inspect()
+    assert hit["selected"] == BAKED and hit["candidate_count"] == 1
+    assert hit["env_hash"] == cold["env_hash"]
     assert inspect(automatic=False)["selected"] is None
     assert not doc.environment.baked_image
     env = doc.environment.model_copy(update={"baked_image": BAKED})
